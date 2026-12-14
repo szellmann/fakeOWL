@@ -11,11 +11,7 @@
 #include <fake/cuda.h>
 
 #include "Resource.h"
-
-namespace visionaray
-{
-    class Texture;
-} // visionaray
+#include "TextureBackend.h"
 
 namespace fake
 {
@@ -56,7 +52,7 @@ namespace fake
         const void* accessor;
 
     private:
-        std::shared_ptr<visionaray::Texture> vtex;
+        std::shared_ptr<TextureStorage> storage;
         OWLTexelFormat texelFormat;
     };
 } // fake

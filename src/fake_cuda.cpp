@@ -1,11 +1,13 @@
 // Copyright 2021-2026 Stefan Zellmann
 // SPDX-License-Identifier: Apache-2.0
 
-#include "VisionarayTexture.h" // keep on top!
+#include <cstring>
+#include <memory>
 
 #include <fake/cuda.h>
 
 #include "Texture.h"
+#include "TextureBackend.h"
 
 enum class CudaType {
     Char1,
@@ -156,108 +158,41 @@ inline CudaType toCudaType(cudaChannelFormatDesc d) {
     return CudaType::Unknown;
 }
 
+inline unsigned numFloatChannels(CudaType t) {
+    switch (t) {
+    case CudaType::Float1:  return 1;
+    case CudaType::Float2:  return 2;
+    case CudaType::Float3:  return 3;
+    case CudaType::Float4:  return 4;
+
+    default: return 0;
+    }
+}
+
 struct cudaArray
 {
     cudaArray(size_t w, size_t h, CudaType t)
         : width(w)
         , height(h)
         , type(t)
+        , storage(fake::createArrayStorage(numFloatChannels(t), w, h))
     {
-        using namespace visionaray;
-
-        unsigned dims = height <= 1 ? 1 : 2;
-
-        // 1D
-        if (t == CudaType::Float1 && dims == 1)
-            ptr = (cudaArray_t *)new texture<float,1>(width);
-        else if (t == CudaType::Float2 && dims == 1)
-            ptr = (cudaArray_t *)new texture<vec2,1>(width);
-        else if (t == CudaType::Float3 && dims == 1)
-            ptr = (cudaArray_t *)new texture<vec3,1>(width);
-        else if (t == CudaType::Float4 && dims == 1)
-            ptr = (cudaArray_t *)new texture<vec4,1>(width);
-
-        // 2D
-        else if (t == CudaType::Float1 && dims == 2)
-            ptr = (cudaArray_t *)new texture<float,2>(width,height);
-        else if (t == CudaType::Float2 && dims == 2)
-            ptr = (cudaArray_t *)new texture<vec2,2>(width,height);
-        else if (t == CudaType::Float3 && dims == 2)
-            ptr = (cudaArray_t *)new texture<vec3,2>(width,height);
-        else if (t == CudaType::Float4 && dims == 2)
-            ptr = (cudaArray_t *)new texture<vec4,2>(width,height);
-        else {
+        if (!storage) {
             width = height = 0;
             type = CudaType::Unknown;
-            ptr = nullptr;
         }
     }
 
-    const char* data() const
+    char* data()
     {
-        using namespace visionaray;
-
-        unsigned dims = height <= 1 ? 1 : 2;
-
-        // 1D
-        if (type == CudaType::Float1 && dims == 1)
-            return (const char *)((texture<float,1>*)ptr)->data();
-        else if (type == CudaType::Float2 && dims == 1)
-            return (const char *)((texture<vec2,1>*)ptr)->data();
-        else if (type == CudaType::Float3 && dims == 1)
-            return (const char *)((texture<vec3,1>*)ptr)->data();
-        else if (type == CudaType::Float4 && dims == 1)
-            return (const char *)((texture<vec4,1>*)ptr)->data();
-
-        // 2D
-        else if (type == CudaType::Float1 && dims == 2)
-            return (const char *)((texture<float,2>*)ptr)->data();
-        else if (type == CudaType::Float2 && dims == 2)
-            return (const char *)((texture<vec2,2>*)ptr)->data();
-        else if (type == CudaType::Float3 && dims == 2)
-            return (const char *)((texture<vec3,2>*)ptr)->data();
-        else if (type == CudaType::Float4 && dims == 2)
-            return (const char *)((texture<vec4,2>*)ptr)->data();
-
-        else
-            return nullptr;
+        return storage ? storage->data() : nullptr;
     }
 
     size_t width = 0;
     size_t height = 0;
     CudaType type = CudaType::Unknown;
-    void *ptr = nullptr;
-    void *accessor = nullptr;
+    std::unique_ptr<fake::ArrayStorage> storage;
 };
-
-inline visionaray::tex_address_mode mapAddressMode(cudaTextureAddressMode mode)
-{
-    if (mode==cudaAddressModeWrap)
-        return visionaray::Wrap;
-    else if (mode==cudaAddressModeMirror)
-        return visionaray::Mirror;
-    else if (mode==cudaAddressModeClamp)
-        return visionaray::Clamp;
-    else
-        return visionaray::Border;
-}
-
-inline visionaray::tex_filter_mode mapFilterMode(cudaTextureFilterMode mode)
-{
-    if (mode==cudaFilterModePoint)
-        return visionaray::Nearest;
-    else
-        return visionaray::Linear;
-}
-
-template <typename T>
-void prepareTexture(visionaray::texture<T,1>& tex, const cudaTextureDesc& desc)
-{
-    tex.set_address_mode(0,mapAddressMode(desc.addressMode[0]));
-    tex.set_filter_mode(mapFilterMode(desc.filterMode));
-    tex.set_normalized_coords(desc.normalizedCoords);
-    tex.set_color_space(desc.sRGB ? visionaray::sRGB : visionaray::RGB);
-}
 
 // API
 
@@ -274,7 +209,7 @@ cudaError_t cudaMallocArray(cudaArray_t* array,
 {
     *array = new cudaArray(width,height,toCudaType(*desc));
 
-    if ((*array)->width==0 || (*array)->height==0 || (*array)->type==CudaType::Unknown || (*array)->ptr==nullptr)
+    if ((*array)->width==0 || (*array)->height==0 || (*array)->type==CudaType::Unknown || (*array)->storage==nullptr)
         return cudaErrorInvalidValue;
 
     return cudaSuccess;
@@ -313,18 +248,12 @@ cudaError_t cudaCreateTextureObject(cudaTextureObject_t* pTexObject,
                                     const cudaTextureDesc* pTexDesc,
                                     const cudaResourceViewDesc* pResViewDesc)
 {
-    using namespace visionaray;
-
     cudaArray* arr = pResDesc->res.array.array;
 
     if (1) {
-        texture<vec4,1>* tex = (texture<vec4,1>*)arr->ptr;
+        const void* accessor = arr->storage->createAccessor(*pTexDesc);
 
-        prepareTexture(*tex,*pTexDesc);
-
-        arr->accessor = new texture_ref<vec4,1>(*tex);
-
-        fake::Texture::Reference ref = { OWL_TEXEL_FORMAT_RGBA32F, arr->accessor };
+        fake::Texture::Reference ref = { OWL_TEXEL_FORMAT_RGBA32F, accessor };
 
         *pTexObject = registerTexture(ref);
     }

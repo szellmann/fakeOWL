@@ -27,6 +27,7 @@ set(HEADERS
     RayGen.h
     Resource.h
     Texture.h
+    TextureBackend.h
     Trace.h
     VarDecl.h
     Visionaray.h
