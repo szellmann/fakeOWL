@@ -10,6 +10,14 @@
 
 namespace fake
 {
+    // The Visionaray backend's thread pool, shared by ray gen launches and
+    // BVH builds (which never run at the same time)
+    inline visionaray::thread_pool& backendThreadPool()
+    {
+        static visionaray::thread_pool pool{std::thread::hardware_concurrency()};
+        return pool;
+    }
+
     // Runs ray gen launches on Visionaray's thread pool
     class Executor
     {
@@ -17,7 +25,7 @@ namespace fake
         template <typename Func>
         void for_each(int32_t xmin, int32_t xmax, Func func)
         {
-            fake::parallel::for_each(threadPool, xmin, xmax, func);
+            fake::parallel::for_each(backendThreadPool(), xmin, xmax, func);
         }
 
         template <typename Func>
@@ -25,11 +33,8 @@ namespace fake
                       int32_t ymin, int32_t ymax,
                       Func func)
         {
-            fake::parallel::for_each(threadPool, xmin, xmax,
+            fake::parallel::for_each(backendThreadPool(), xmin, xmax,
                                      ymin, ymax, func);
         }
-
-    private:
-        visionaray::thread_pool threadPool{std::thread::hardware_concurrency()};
     };
 } // fake

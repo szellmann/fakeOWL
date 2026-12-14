@@ -15,6 +15,11 @@ option(FAKE_OWL_BUILD_SAMPLES "Build the Samples?" OFF)
 set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray|embree)")
 set_property(CACHE FAKE_OWL_BACKEND PROPERTY STRINGS visionaray embree)
 
+# Visionaray backend: branching factor of the BVHs over geometry. "auto"
+# uses 8-wide BVHs with AVX2, 4-wide ones otherwise (SSE4.1, NEON, none).
+set(FAKE_OWL_VISIONARAY_BVH_WIDTH "auto" CACHE STRING "Visionaray backend BVH width (auto|4|8)")
+set_property(CACHE FAKE_OWL_VISIONARAY_BVH_WIDTH PROPERTY STRINGS auto 4 8)
+
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_SOURCE_DIR}/include/owl)
 include_directories(${PROJECT_SOURCE_DIR}/include/owl/fakeOwl)

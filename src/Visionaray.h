@@ -33,6 +33,23 @@
 
 namespace visionaray
 {
+    // BVHs over geometry (triangles, user geometry) are built as binary
+    // BVHs and then collapsed into wide ones, as set by
+    // FAKE_OWL_VISIONARAY_BVH_WIDTH (CMake: 8 with AVX2, else 4)
+#ifndef FAKE_OWL_VISIONARAY_BVH_WIDTH
+#define FAKE_OWL_VISIONARAY_BVH_WIDTH 4
+#endif
+
+#if FAKE_OWL_VISIONARAY_BVH_WIDTH == 8
+    template <typename P>
+    using GeomBVH = bvh8<P>;
+#elif FAKE_OWL_VISIONARAY_BVH_WIDTH == 4
+    template <typename P>
+    using GeomBVH = bvh4<P>;
+#else
+#error "FAKE_OWL_VISIONARAY_BVH_WIDTH must be 4 or 8"
+#endif
+
     // Ray and hit record types used by the Visionaray backend
 
     //--- Ray with payload --------------------------------
@@ -176,6 +193,7 @@ namespace visionaray
         {
             hr.t = res->hitT;
             hr.prim_id = prim.prim_id;
+            hr.geom_id = prim.geom_id;
             hr.geom = prim.userGeom;
             hr.kind = OWL_GEOM_USER;
             hr.objectRayOrigin = r.ori;
@@ -191,52 +209,41 @@ namespace visionaray
 
     //--- TrianglePrimitive -----------------------------
 
-    struct TrianglePrimitive : basic_triangle<3, float>
+    // Plain triangles, so that wide BVHs store them packed into SIMD
+    // bundles (4 or 8 triangles tested at once). prim_id is the triangle's
+    // index in its geometry, geom_id the geometry's index in its group;
+    // everything else about a hit is looked up after traversal.
+    typedef basic_triangle<3, float> TrianglePrimitive;
+
+    // Masks out hits on culled faces (OPTIX_RAY_FLAG_CULL_xxx_FACING_TRIANGLES);
+    // works on single and packed triangles. Only used when one of the
+    // culling flags is set.
+    struct CullingIntersector : basic_intersector<CullingIntersector>
     {
-        // Geometric normal for front or back-face culling
-        vec3f gn;
+        bool cullBack = false;
+        bool cullFront = false;
 
-        // Triangles geometry this primitive belongs to
-        const fake::TrianglesGeom* trianglesGeom;
-    };
+        // Boxes etc. (binary BVH traversal)
+        using basic_intersector<CullingIntersector>::operator();
 
-    static __forceinline__ HitRecord intersect(Ray r, const TrianglePrimitive& prim)
-    {
-        HitRecord result;
-        float ndotv = dot(prim.gn, -r.dir);
-        bool cull = (r.payload->rayFlags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES) && ndotv < 0.f;
-        cull     |= (r.payload->rayFlags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) && ndotv >= 0.f;
-
-        if (!cull)
+        template <typename R, typename F, typename I>
+        VSNRAY_FUNC auto operator()(const R& r, const basic_triangle<3, F, I>& tri)
+            -> decltype(visionaray::intersect(r, tri))
         {
-            auto hr = intersect(r, (const basic_triangle<3, float>&)prim);
 
-            if (hr.hit)
-            {
-                result.hit = hr.hit;
-                result.t = hr.t;
-                result.prim_id = hr.prim_id;
-                result.geom_id = hr.geom_id;
-                result.u = hr.u;
-                result.v = hr.v;
-                result.geom = prim.trianglesGeom;
-                result.kind = OWL_GEOM_TRIANGLES;
-                result.instID = r.payload->instID;
-                result.objectToWorldTransform = r.payload->objectToWorldTransform;
-                result.worldToObjectTransform = r.payload->worldToObjectTransform;
-                result.objectRayOrigin = r.ori;
-                result.objectRayDirection = r.dir;
-                result.hitKind = ndotv >= 0.f ? 0xFE : 0xFF;
-            }
+            auto hr = intersect(r, tri);
+
+            vector<3, F> dir(F(r.dir.x), F(r.dir.y), F(r.dir.z));
+            F ndotv = dot(cross(tri.e1, tri.e2), -dir);
+
+            if (cullBack)
+                hr.hit = hr.hit && !(ndotv < F(0.f));
+            if (cullFront)
+                hr.hit = hr.hit && !(ndotv >= F(0.f));
+
+            return hr;
         }
-        return result;
-    }
-
-    inline void split_primitive(aabb& L, aabb& R, float plane, int axis, TrianglePrimitive const& prim)
-    {
-        return split_primitive(L, R, plane, axis, (const basic_triangle<3, float>&)prim);
-    }
-
+    };
 
     //--- GroupBVH ----------------------------------------
 
@@ -266,12 +273,23 @@ namespace visionaray
 
             struct
             {
-                bvh<UserGeomPrimitive>::bvh_ref* accessor = nullptr;
+                GeomBVH<UserGeomPrimitive>::bvh_ref* accessor = nullptr;
+
+                // Indexed by geom_id
+                fake::UserGeom* const* userGeoms = nullptr;
             } asUserGeomGroup;
 
             struct
             {
-                bvh<TrianglePrimitive>::bvh_ref* accessor = nullptr;
+                GeomBVH<TrianglePrimitive>::bvh_ref* accessor = nullptr;
+
+                // Indexed by geom_id
+                fake::TrianglesGeom* const* trianglesGeoms = nullptr;
+
+                // Geometric normals (cross(e1, e2)) of all triangles, and
+                // where each geometry's triangles start in that array
+                const vec3* normals = nullptr;
+                const unsigned* normalsOffsets = nullptr;
             } asTrianglesGeomGroup;
 
             struct
@@ -319,10 +337,10 @@ namespace visionaray
         struct
         {
             // The BVH data
-            std::shared_ptr<bvh<UserGeomPrimitive>> data = nullptr;
+            std::shared_ptr<GeomBVH<UserGeomPrimitive>> data = nullptr;
 
             // An accessor for the BVH data as user geometry
-            bvh<UserGeomPrimitive>::bvh_ref accessor;
+            GeomBVH<UserGeomPrimitive>::bvh_ref accessor;
 
             // Pointer to the geom data
             fake::UserGeom** userGeoms = nullptr;
@@ -334,16 +352,20 @@ namespace visionaray
         struct
         {
             // The BVH data
-            std::shared_ptr<bvh<TrianglePrimitive>> data = nullptr;
+            std::shared_ptr<GeomBVH<TrianglePrimitive>> data = nullptr;
 
             // An accessor for the BVH data as user geometry
-            bvh<TrianglePrimitive>::bvh_ref accessor;
+            GeomBVH<TrianglePrimitive>::bvh_ref accessor;
 
             // Pointer to the geom data
             fake::TrianglesGeom** trianglesGeoms = nullptr;
 
             // Number of triangles geoms
             std::size_t numTrianglesGeoms = 0;
+
+            // Geometric normals, and the first normal of each geom
+            aligned_vector<vec3> normals;
+            std::vector<unsigned> normalsOffsets;
         } asTrianglesGeomGroup;
 
         struct
@@ -386,12 +408,79 @@ namespace visionaray
     }
 
     static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference::Instance& bvh);
+
+    // Closest hit in a (wide) geometry BVH. Returns IDs, t and
+    // barycentrics only, as Visionaray's wide traversal does.
+    template <typename BVHRef, typename Intersector>
+    static __forceinline__ hit_record<Ray, primitive<unsigned>> traverseGeomBVH(
+            const Ray& r, const BVHRef& ref, Intersector& isect)
+    {
+        return intersect_ray1_bvhN<detail::ClosestHit>(r, ref, isect);
+    }
+
+    // Fills in what the geometry BVH traversal does not return. r is the
+    // ray in the geometry's object space, the payload has the instance.
+    static __forceinline__ HitRecord makeHitRecord(const Ray& r,
+                                                   const hit_record<Ray, primitive<unsigned>>& hr,
+                                                   const fake::Geom* geom,
+                                                   OWLGeomKind kind)
+    {
+        HitRecord result;
+        result.hit = true;
+        result.t = hr.t;
+        result.prim_id = hr.prim_id;
+        result.geom_id = hr.geom_id;
+        result.u = hr.u;
+        result.v = hr.v;
+        result.geom = geom;
+        result.kind = kind;
+        result.instID = r.payload->instID;
+        result.objectToWorldTransform = r.payload->objectToWorldTransform;
+        result.worldToObjectTransform = r.payload->worldToObjectTransform;
+        result.objectRayOrigin = r.ori;
+        result.objectRayDirection = r.dir;
+        return result;
+    }
+
     static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference& bvh)
     {
         if (bvh.asUserGeomGroup.accessor)
-            return closest_hit(r, bvh.asUserGeomGroup.accessor, bvh.asUserGeomGroup.accessor + 1);
+        {
+            default_intersector isect;
+            auto hr = traverseGeomBVH(r, *bvh.asUserGeomGroup.accessor, isect);
+            if (!hr.hit)
+                return {};
+
+            const fake::UserGeom* geom = bvh.asUserGeomGroup.userGeoms[hr.geom_id];
+            return makeHitRecord(r, hr, geom, OWL_GEOM_USER);
+        }
         else if (bvh.asTrianglesGeomGroup.accessor)
-            return closest_hit(r, bvh.asTrianglesGeomGroup.accessor, bvh.asTrianglesGeomGroup.accessor + 1);
+        {
+            const auto& group = bvh.asTrianglesGeomGroup;
+            unsigned flags = r.payload->rayFlags;
+
+            hit_record<Ray, primitive<unsigned>> hr;
+            if (flags & (OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES | OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES))
+            {
+                CullingIntersector isect;
+                isect.cullBack = flags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+                isect.cullFront = flags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES;
+                hr = traverseGeomBVH(r, *group.accessor, isect);
+            }
+            else
+            {
+                default_intersector isect;
+                hr = traverseGeomBVH(r, *group.accessor, isect);
+            }
+
+            if (!hr.hit)
+                return {};
+
+            HitRecord result = makeHitRecord(r, hr, group.trianglesGeoms[hr.geom_id], OWL_GEOM_TRIANGLES);
+            vec3 n = group.normals[group.normalsOffsets[hr.geom_id] + hr.prim_id];
+            result.hitKind = dot(n, -r.dir) >= 0.f ? 0xFE : 0xFF;
+            return result;
+        }
         else if (bvh.asInstanceGroup.accessor)
             return closest_hit(r, bvh.asInstanceGroup.accessor, bvh.asInstanceGroup.accessor + 1);
 

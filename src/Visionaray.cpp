@@ -8,6 +8,7 @@
 #include <visionaray/math/ray.h>
 #include <visionaray/aligned_vector.h>
 
+#include "VisionarayParallel.h" // keep on top!
 #include "Visionaray.h" // keep on top!
 #include "Context.h"
 #include "Trace.h"
@@ -98,9 +99,28 @@ namespace visionaray
         return result;
     }
 
+    //--- Geometry BVHs ----------------------------------
+
+    // Builds a binary BVH and collapses it into a wide one
+    template <typename P>
+    static GeomBVH<P> buildGeomBVH(binned_sah_builder& builder, aligned_vector<P>& prims)
+    {
+        bvh<P> binary = builder.build(bvh<P>{}, prims.data(), prims.size());
+
+        GeomBVH<P> wide;
+
+        if (binary.num_nodes() > 0 && binary.node(0).get_bounds().valid())
+        {
+            bvh_collapser collapser;
+            collapser.collapse(binary, wide, fake::backendThreadPool());
+        }
+
+        return wide;
+    }
+
     //--- Traversable -------------------------------------
 
-    fake::TraversableHandle registerTraversable(const bvh<UserGeomPrimitive>::bvh_ref& ref)
+    fake::TraversableHandle registerTraversable(const GeomBVH<UserGeomPrimitive>::bvh_ref& ref)
     {
         fake::Traversable traversable;
         traversable.accessor = (const void*)&ref;
@@ -147,7 +167,7 @@ namespace visionaray
 
     void GroupBVH::reset(fake::UserGeom** userGeoms, std::size_t numUserGeoms)
     {
-        asUserGeomGroup.data.reset(new bvh<UserGeomPrimitive>);
+        asUserGeomGroup.data.reset(new GeomBVH<UserGeomPrimitive>);
 
         asUserGeomGroup.accessor = asUserGeomGroup.data->ref();
 
@@ -158,7 +178,7 @@ namespace visionaray
 
     void GroupBVH::reset(fake::TrianglesGeom** triGeoms, std::size_t numTrianglesGeoms)
     {
-        asTrianglesGeomGroup.data.reset(new bvh<TrianglePrimitive>);
+        asTrianglesGeomGroup.data.reset(new GeomBVH<TrianglePrimitive>);
 
         asTrianglesGeomGroup.accessor = asTrianglesGeomGroup.data->ref();
 
@@ -222,6 +242,7 @@ namespace visionaray
                     prims[primIndex].userGeom = userGeom;
                     // Might be duplicate primIDs, but that's ok
                     prims[primIndex].prim_id = (unsigned)j;
+                    prims[primIndex].geom_id = (unsigned)i;
 
                     ++primIndex;
                 }
@@ -232,7 +253,7 @@ namespace visionaray
             builder.enable_spatial_splits(false);
 
             std::cout << "Building BVH...\n";
-            *asUserGeomGroup.data = builder.build(bvh<UserGeomPrimitive>{}, prims.data(), prims.size());
+            *asUserGeomGroup.data = buildGeomBVH(builder, prims);
             std::cout << "Done!\n";
 
             asUserGeomGroup.accessor = asUserGeomGroup.data->ref();
@@ -249,10 +270,15 @@ namespace visionaray
 
             aligned_vector<TrianglePrimitive> prims(primCount);
 
+            asTrianglesGeomGroup.normals.resize(primCount);
+            asTrianglesGeomGroup.normalsOffsets.resize(asTrianglesGeomGroup.numTrianglesGeoms);
+
             std::size_t primIndex = 0;
             for (std::size_t i = 0; i < asTrianglesGeomGroup.numTrianglesGeoms; ++i)
             {
                 fake::TrianglesGeom* triGeom = asTrianglesGeomGroup.trianglesGeoms[i];
+
+                asTrianglesGeomGroup.normalsOffsets[i] = (unsigned)primIndex;
 
                 for (std::size_t j = 0; j < triGeom->getIndexCount(); ++j)
                 {
@@ -261,13 +287,14 @@ namespace visionaray
                     owl::vec3f v2 = triGeom->getVertex(index.y);
                     owl::vec3f v3 = triGeom->getVertex(index.z);
 
-                    prims[primIndex].trianglesGeom = triGeom;
                     // Might be duplicate primIDs, but that's ok
                     prims[primIndex].prim_id = (unsigned)j;
+                    prims[primIndex].geom_id = (unsigned)i;
                     prims[primIndex].v1 = { v1.x, v1.y, v1. z };
                     prims[primIndex].e1 = { v2.x-v1.x, v2.y-v1.y, v2.z-v1.z };
                     prims[primIndex].e2 = { v3.x-v1.x, v3.y-v1.y, v3.z-v1.z };
-                    prims[primIndex].gn = normalize(cross(prims[primIndex].e1, prims[primIndex].e2));
+                    // For the hit kind (front or back face)
+                    asTrianglesGeomGroup.normals[primIndex] = cross(prims[primIndex].e1, prims[primIndex].e2);
                     ++primIndex;
                 }
             }
@@ -277,7 +304,7 @@ namespace visionaray
             builder.enable_spatial_splits(false);
 
             //std::cout << "Building BVH...\n";
-            *asTrianglesGeomGroup.data = builder.build(bvh<TrianglePrimitive>{}, prims.data(), prims.size());
+            *asTrianglesGeomGroup.data = buildGeomBVH(builder, prims);
             auto bounds = asTrianglesGeomGroup.data->node(0).get_bounds();
             //std::cout << "Done!\n";
 
@@ -356,11 +383,15 @@ namespace visionaray
         {
             reference.bounds = asUserGeomGroup.data->node(0).get_bounds();
             reference.asUserGeomGroup.accessor = &asUserGeomGroup.accessor;
+            reference.asUserGeomGroup.userGeoms = asUserGeomGroup.userGeoms;
         }
         if (asTrianglesGeomGroup.data != nullptr)
         {
             reference.bounds = asTrianglesGeomGroup.data->node(0).get_bounds();
             reference.asTrianglesGeomGroup.accessor = &asTrianglesGeomGroup.accessor;
+            reference.asTrianglesGeomGroup.trianglesGeoms = asTrianglesGeomGroup.trianglesGeoms;
+            reference.asTrianglesGeomGroup.normals = asTrianglesGeomGroup.normals.data();
+            reference.asTrianglesGeomGroup.normalsOffsets = asTrianglesGeomGroup.normalsOffsets.data();
         }
         else if (asInstanceGroup.data != nullptr)
         {

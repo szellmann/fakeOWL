@@ -116,6 +116,27 @@ target_include_directories(owl INTERFACE
 target_compile_definitions(owl PRIVATE ${BACKEND_DEFINITIONS})
 target_include_directories(owl PRIVATE ${BACKEND_INCLUDE_DIRS})
 target_link_libraries(owl PRIVATE ${BACKEND_LIBRARIES})
+
+# SIMD instruction set (compiler flags and FAKE_OWL_WITH_xxx definitions)
+include(SetTargetArch)
+fake_owl_set_target_arch(owl)
+message(STATUS "fakeOwl SIMD instruction set: ${FAKE_OWL_SIMD_ISA}")
+
+if (FAKE_OWL_BACKEND STREQUAL "visionaray")
+    if (FAKE_OWL_VISIONARAY_BVH_WIDTH STREQUAL "auto")
+        if (FAKE_OWL_SIMD_ISA STREQUAL "AVX2")
+            set(BVH_WIDTH 8)
+        else()
+            set(BVH_WIDTH 4)
+        endif()
+    elseif (FAKE_OWL_VISIONARAY_BVH_WIDTH MATCHES "^(4|8)$")
+        set(BVH_WIDTH ${FAKE_OWL_VISIONARAY_BVH_WIDTH})
+    else()
+        message(FATAL_ERROR "Unknown FAKE_OWL_VISIONARAY_BVH_WIDTH: ${FAKE_OWL_VISIONARAY_BVH_WIDTH} (supported: auto, 4, 8)")
+    endif()
+    target_compile_definitions(owl PRIVATE FAKE_OWL_VISIONARAY_BVH_WIDTH=${BVH_WIDTH})
+    message(STATUS "fakeOwl Visionaray backend BVH width: ${BVH_WIDTH}")
+endif()
 add_library(owl::owl ALIAS owl)
 
 # =========================================================
