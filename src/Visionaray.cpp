@@ -36,7 +36,7 @@ namespace visionaray
     {
         static const InstanceTransformQuirks quirks = []()
         {
-            auto near = [](const vec3& a, const vec3& b)
+            auto nearlyEqual = [](const vec3& a, const vec3& b)
             {
                 return length(a - b) < 1e-4f;
             };
@@ -55,9 +55,9 @@ namespace visionaray
             inst.transform_ray(r);
 
             InstanceTransformQuirks q;
-            q.transposes3x3 = !near(r.dir, inverse(A) * vec3(1.f, 2.f, 3.f));
+            q.transposes3x3 = !nearlyEqual(r.dir, inverse(A) * vec3(1.f, 2.f, 3.f));
             mat3 applied = q.transposes3x3 ? inverse(transpose(A)) : inverse(A);
-            q.translatesLast = near(r.ori, -t) && !near(r.ori, applied * -t);
+            q.translatesLast = nearlyEqual(r.ori, -t) && !nearlyEqual(r.ori, applied * -t);
             return q;
         }();
         return quirks;
