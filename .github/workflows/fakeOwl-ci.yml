@@ -1,0 +1,95 @@
+name: fakeOwl CI
+
+on:
+  push:
+    branches: [ main, ci ]
+  pull_request:
+    branches: [ main ]
+
+env:
+  EMBREE_VERSION: 4.5.0
+  TBB_VERSION: 2023.2.0
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2022]
+        config: [Release, Debug]
+        backend: [visionaray, embree]
+
+    name: OS ${{ matrix.os }} - config ${{ matrix.config }} - backend ${{ matrix.backend }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    # GLFW (samples) needs the X11 and OpenGL headers
+    - name: Install Linux dependencies
+      if: matrix.os == 'ubuntu-24.04'
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y xorg-dev libgl1-mesa-dev
+
+    # Embree: release packages on Linux and Windows (they contain the TBB
+    # runtime, but not its headers, so TBB comes from oneTBB's packages),
+    # Homebrew on macOS (pulls in TBB)
+    - name: Install Embree and TBB (Linux)
+      if: matrix.backend == 'embree' && matrix.os == 'ubuntu-24.04'
+      run: |
+        mkdir -p "$RUNNER_TEMP/deps" && cd "$RUNNER_TEMP/deps"
+        curl -sSL -o embree.tar.gz "https://github.com/RenderKit/embree/releases/download/v${EMBREE_VERSION}/embree-${EMBREE_VERSION}.x86_64.linux.tar.gz"
+        curl -sSL -o tbb.tgz "https://github.com/uxlfoundation/oneTBB/releases/download/v${TBB_VERSION}/oneapi-tbb-${TBB_VERSION}-lin.tgz"
+        mkdir embree && tar xzf embree.tar.gz -C embree
+        tar xzf tbb.tgz
+        echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/deps/embree;$RUNNER_TEMP/deps/oneapi-tbb-${TBB_VERSION}" >> "$GITHUB_ENV"
+        echo "LD_LIBRARY_PATH=$RUNNER_TEMP/deps/oneapi-tbb-${TBB_VERSION}/lib/intel64/gcc4.8:$RUNNER_TEMP/deps/embree/lib64:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+
+    - name: Install Embree and TBB (macOS)
+      if: matrix.backend == 'embree' && matrix.os == 'macos-15'
+      run: brew install embree
+
+    - name: Install Embree and TBB (Windows)
+      if: matrix.backend == 'embree' && matrix.os == 'windows-2022'
+      run: |
+        mkdir -p "$RUNNER_TEMP/deps" && cd "$RUNNER_TEMP/deps"
+        curl -sSL -o embree.zip "https://github.com/RenderKit/embree/releases/download/v${EMBREE_VERSION}/embree-${EMBREE_VERSION}.x64.windows.zip"
+        curl -sSL -o tbb.zip "https://github.com/uxlfoundation/oneTBB/releases/download/v${TBB_VERSION}/oneapi-tbb-${TBB_VERSION}-win.zip"
+        7z x -y -oembree embree.zip > /dev/null
+        7z x -y tbb.zip > /dev/null
+        deps="$(cygpath -m "$RUNNER_TEMP/deps")"
+        echo "CMAKE_PREFIX_PATH=$deps/embree;$deps/oneapi-tbb-${TBB_VERSION}" >> "$GITHUB_ENV"
+        # DLLs for running the samples
+        cygpath -w "$RUNNER_TEMP/deps/oneapi-tbb-${TBB_VERSION}/redist/intel64/vc14" >> "$GITHUB_PATH"
+        cygpath -w "$RUNNER_TEMP/deps/embree/bin" >> "$GITHUB_PATH"
+
+    - name: Configure
+      run: >
+        cmake -LA -B "${{ github.workspace }}/build"
+        -DCMAKE_BUILD_TYPE=${{ matrix.config }}
+        -DFAKE_OWL_BACKEND=${{ matrix.backend }}
+        -DFAKE_OWL_BUILD_SAMPLES:BOOL=ON
+        -DFAKE_OWL_BUILD_TESTS:BOOL=ON
+
+    - name: Build
+      run: cmake --build "${{ github.workspace }}/build" --config ${{ matrix.config }} --parallel
+
+    # Image tests (path tracing samples, too slow in Debug)
+    - name: Test
+      if: matrix.config == 'Release'
+      run: ctest --test-dir "${{ github.workspace }}/build" -C ${{ matrix.config }} --output-on-failure
+
+    - name: Upload test images
+      if: failure() && matrix.config == 'Release'
+      uses: actions/upload-artifact@v4
+      with:
+        name: test-images-${{ matrix.os }}-${{ matrix.backend }}
+        path: ${{ github.workspace }}/build/tests/**/*.png
+        if-no-files-found: ignore
