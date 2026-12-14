@@ -9,6 +9,13 @@
 // hip
 #include <hip/hip_runtime.h>
 #endif
+#ifdef FAKE_OWL_HAVE_TBB
+// tbb
+#include <tbb/blocked_range.h>
+#include <tbb/blocked_range2d.h>
+#include <tbb/blocked_range3d.h>
+#include <tbb/parallel_for.h>
+#endif
 // visionaray
 #include "visionaray/detail/parallel_for.h"
 #include "visionaray/detail/thread_pool.h"
@@ -113,6 +120,61 @@ namespace visionaray {
       }
     }
   }
+#endif
+
+#ifdef FAKE_OWL_HAVE_TBB
+  // Uses TBB's own task scheduler, no thread pool argument. Note: inside
+  // this namespace, "tbb" names this namespace, so TBB itself is ::tbb.
+  namespace tbb {
+    template <typename Func>
+    void for_each(int32_t xmin, int32_t xmax, Func func)
+    {
+      ::tbb::parallel_for(
+          ::tbb::blocked_range<int32_t>(xmin, xmax, 1024),
+          [&](const ::tbb::blocked_range<int32_t> &r) {
+            for (int32_t x = r.begin(); x != r.end(); ++x) {
+              func(x);
+            }
+          });
+    }
+
+    template <typename Func>
+    void for_each(int32_t xmin, int32_t xmax,
+                  int32_t ymin, int32_t ymax,
+                  Func func)
+    {
+      ::tbb::parallel_for(
+          ::tbb::blocked_range2d<int32_t>(ymin, ymax, 64, xmin, xmax, 64),
+          [&](const ::tbb::blocked_range2d<int32_t> &r) {
+            for (int32_t y = r.rows().begin(); y != r.rows().end(); ++y) {
+              for (int32_t x = r.cols().begin(); x != r.cols().end(); ++x) {
+                func(x, y);
+              }
+            }
+          });
+    }
+
+    template <typename Func>
+    void for_each(int32_t xmin, int32_t xmax,
+                  int32_t ymin, int32_t ymax,
+                  int32_t zmin, int32_t zmax,
+                  Func func)
+    {
+      ::tbb::parallel_for(
+          ::tbb::blocked_range3d<int32_t>(zmin, zmax, 8,
+                                          ymin, ymax, 8,
+                                          xmin, xmax, 8),
+          [&](const ::tbb::blocked_range3d<int32_t> &r) {
+            for (int32_t z = r.pages().begin(); z != r.pages().end(); ++z) {
+              for (int32_t y = r.rows().begin(); y != r.rows().end(); ++y) {
+                for (int32_t x = r.cols().begin(); x != r.cols().end(); ++x) {
+                  func(x, y, z);
+                }
+              }
+            }
+          });
+    }
+  } // tbb
 #endif
 
 #ifdef __CUDACC__
