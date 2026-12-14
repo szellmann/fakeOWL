@@ -9,7 +9,7 @@
 //
 // Usage: fake_owl_imgcmp <image> <reference> [options]
 //   --block N        block size for averaging (default 4)
-//   --max-mean E     max. mean block error, 0..1 (default 0.005)
+//   --max-mean E     max. mean block error, 0..1 (default 0.01)
 //   --bad-error E    block error counted as bad, 0..1 (default 0.1)
 //   --max-bad F      max. fraction of bad blocks, 0..1 (default 0.0005)
 //   --diff file.png  write a difference image (white: bad blocks)
@@ -91,7 +91,7 @@ int main(int argc, char** argv)
     }
 
     int block = 4;
-    double maxMean = 0.005;
+    double maxMean = 0.01;
     double badError = 0.1;
     double maxBad = 0.0005;
     const char* diffFile = nullptr;

@@ -13,13 +13,29 @@ if (MSVC)
     target_compile_definitions(fake_owl_imgcmp PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
+# Samples that build their scene with <random> distributions get different
+# scenes with different standard libraries: references/ has the scenes of
+# libstdc++ and MSVC's STL (they agree), references/libc++/ those of libc++
+include(CheckCXXSourceCompiles)
+check_cxx_source_compiles("
+    #include <cstddef>
+    #ifndef _LIBCPP_VERSION
+    #error not libc++
+    #endif
+    int main() { return 0; }
+    " FAKE_OWL_HAVE_LIBCXX)
+
 function(fake_owl_add_image_test sample_target output_file)
     get_filename_component(name ${output_file} NAME_WE)
+    set(reference ${CMAKE_CURRENT_SOURCE_DIR}/references/${output_file})
+    if (FAKE_OWL_HAVE_LIBCXX AND EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/references/libc++/${output_file})
+        set(reference ${CMAKE_CURRENT_SOURCE_DIR}/references/libc++/${output_file})
+    endif()
     add_test(NAME image_${name}
         COMMAND ${CMAKE_COMMAND}
             -DSAMPLE=$<TARGET_FILE:${sample_target}>
             -DOUTPUT=${output_file}
-            -DREFERENCE=${CMAKE_CURRENT_SOURCE_DIR}/references/${output_file}
+            -DREFERENCE=${reference}
             -DIMGCMP=$<TARGET_FILE:fake_owl_imgcmp>
             -DWORK_DIR=${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/${name}
             -P ${CMAKE_CURRENT_SOURCE_DIR}/run_image_test.cmake)
