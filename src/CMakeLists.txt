@@ -21,6 +21,7 @@ set(HEADERS
     Module.h
     Params.h
     Program.h
+    ProgramCalls.h
     RayGen.h
     Resource.h
     Texture.h

@@ -14,6 +14,7 @@
 #include "ClosestHit.h"
 #include "Miss.h"
 #include "Module.h"
+#include "ProgramCalls.h"
 #include "Trace.h"
 
 namespace fake
@@ -71,50 +72,24 @@ struct AnyHitIntersector : visionaray::basic_intersector<AnyHitIntersector>
         if (ahProg == nullptr)
             return hr;
 
-        void (*entryPoint)();
-        entryPoint = (void (*)())ahProg->entryPointSym;
+        fake::ProgramCallArgs ahArgs;
+        ahArgs.primID = hr.prim_id;
+        ahArgs.instID = hr.instID;
+        ahArgs.triangleBarycentricU = hr.u;
+        ahArgs.triangleBarycentricV = hr.v;
+        ahArgs.hitKind = hr.hitKind;
+        ahArgs.objectToWorldTransform = r.payload->objectToWorldTransform.data();
+        ahArgs.worldToObjectTransform = r.payload->worldToObjectTransform.data();
+        ahArgs.worldRayOrigin = fake::toVec3f(rayOrigin);
+        ahArgs.worldRayDirection = fake::toVec3f(rayDirection);
+        ahArgs.objectRayOrigin = fake::toVec3f(hr.objectRayOrigin);
+        ahArgs.objectRayDirection = fake::toVec3f(hr.objectRayDirection);
+        ahArgs.rayTmin = tmin;
+        ahArgs.rayTmax = hr.t;
+        ahArgs.p0 = *r.payload->p0;
+        ahArgs.p1 = *r.payload->p1;
 
-        fake::ProgramState* (*fakePrepareAnyHit)();
-        fakePrepareAnyHit
-                = (fake::ProgramState* (*)())ahProg->fakePrepareAnyHitSym;
-        if (!ahProg->fakePrepareAnyHitSym) return hr;
-
-        void (*fakeResetPreviousProgramState)();
-        fakeResetPreviousProgramState
-                = (void (*)())ahProg->fakeResetPreviousProgramStateSym;
-
-        fake::ProgramState* state = fakePrepareAnyHit();
-        state->primID = hr.prim_id;
-        state->instID = hr.instID;
-        state->triangleBarycentricU = hr.u;
-        state->triangleBarycentricV = hr.v;
-        state->hitKind = hr.hitKind;
-        for (int i = 0; i < 12; ++i)
-        {
-            state->objectToWorldTransform[i] = r.payload->objectToWorldTransform.data()[i];
-            state->worldToObjectTransform[i] = r.payload->worldToObjectTransform.data()[i];
-        }
-        state->worldRayOrigin[0] = rayOrigin.x;
-        state->worldRayOrigin[1] = rayOrigin.y;
-        state->worldRayOrigin[2] = rayOrigin.z;
-        state->worldRayDirection[0] = rayDirection.x;
-        state->worldRayDirection[1] = rayDirection.y;
-        state->worldRayDirection[2] = rayDirection.z;
-        state->objectRayOrigin[0] = hr.objectRayOrigin.x;
-        state->objectRayOrigin[1] = hr.objectRayOrigin.y;
-        state->objectRayOrigin[2] = hr.objectRayOrigin.z;
-        state->objectRayDirection[0] = hr.objectRayDirection.x;
-        state->objectRayDirection[1] = hr.objectRayDirection.y;
-        state->objectRayDirection[2] = hr.objectRayDirection.z;
-        state->rayTmin = tmin;
-        state->rayTmax = hr.t;
-        state->p0 = *r.payload->p0;
-        state->p1 = *r.payload->p1;
-        state->sbtPointer = geom->dataPtr;
-
-        entryPoint();
-
-        fakeResetPreviousProgramState();
+        fake::callAnyHit(ahProg, geom->dataPtr, ahArgs);
         return hr;
     }
 
@@ -194,49 +169,24 @@ void optixTrace(OptixTraversableHandle handle,
 
         if (chProg != nullptr)
         {
-            void (*entryPoint)();
-            entryPoint = (void (*)())chProg->entryPointSym;
+            fake::ProgramCallArgs args;
+            args.primID = hr.prim_id;
+            args.instID = hr.instID;
+            args.triangleBarycentricU = hr.u;
+            args.triangleBarycentricV = hr.v;
+            args.hitKind = hr.hitKind;
+            args.objectToWorldTransform = r.payload->objectToWorldTransform.data();
+            args.worldToObjectTransform = r.payload->worldToObjectTransform.data();
+            args.worldRayOrigin = fake::toVec3f(rayOrigin);
+            args.worldRayDirection = fake::toVec3f(rayDirection);
+            args.objectRayOrigin = fake::toVec3f(hr.objectRayOrigin);
+            args.objectRayDirection = fake::toVec3f(hr.objectRayDirection);
+            args.rayTmin = tmin;
+            args.rayTmax = hr.t; // returns hitT in rayTmax
+            args.p0 = *r.payload->p0;
+            args.p1 = *r.payload->p1;
 
-            fake::ProgramState* (*fakePrepareClosestHit)();
-            fakePrepareClosestHit
-                    = (fake::ProgramState* (*)())chProg->fakePrepareClosestHitSym;
-
-            void (*fakeResetPreviousProgramState)();
-            fakeResetPreviousProgramState
-                    = (void (*)())chProg->fakeResetPreviousProgramStateSym;
-
-            fake::ProgramState* state = fakePrepareClosestHit();
-            state->primID = hr.prim_id;
-            state->instID = hr.instID;
-            state->triangleBarycentricU = hr.u;
-            state->triangleBarycentricV = hr.v;
-            state->hitKind = hr.hitKind;
-            for (int i = 0; i < 12; ++i)
-            {
-                state->objectToWorldTransform[i] = r.payload->objectToWorldTransform.data()[i];
-                state->worldToObjectTransform[i] = r.payload->worldToObjectTransform.data()[i];
-            }
-            state->worldRayOrigin[0] = rayOrigin.x;
-            state->worldRayOrigin[1] = rayOrigin.y;
-            state->worldRayOrigin[2] = rayOrigin.z;
-            state->worldRayDirection[0] = rayDirection.x;
-            state->worldRayDirection[1] = rayDirection.y;
-            state->worldRayDirection[2] = rayDirection.z;
-            state->objectRayOrigin[0] = hr.objectRayOrigin.x;
-            state->objectRayOrigin[1] = hr.objectRayOrigin.y;
-            state->objectRayOrigin[2] = hr.objectRayOrigin.z;
-            state->objectRayDirection[0] = hr.objectRayDirection.x;
-            state->objectRayDirection[1] = hr.objectRayDirection.y;
-            state->objectRayDirection[2] = hr.objectRayDirection.z;
-            state->rayTmin = tmin;
-            state->rayTmax = hr.t; // returns hitT in rayTmax
-            state->p0 = *r.payload->p0;
-            state->p1 = *r.payload->p1;
-            state->sbtPointer = geom->dataPtr;
-
-            entryPoint();
-
-            fakeResetPreviousProgramState();
+            fake::callClosestHit(chProg, geom->dataPtr, args);
         }
     }
     else
@@ -249,39 +199,17 @@ void optixTrace(OptixTraversableHandle handle,
             {
                 fake::Miss* missProg = module->getMissProg(0/*TODO*/);
 
-                void (*entryPoint)();
-                entryPoint = (void (*)())missProg->entryPointSym;
+                fake::ProgramCallArgs args;
+                args.worldRayOrigin = fake::toVec3f(rayOrigin);
+                args.worldRayDirection = fake::toVec3f(rayDirection);
+                args.objectRayOrigin = fake::toVec3f(hr.objectRayOrigin);
+                args.objectRayDirection = fake::toVec3f(hr.objectRayDirection);
+                args.rayTmin = tmin;
+                args.rayTmax = tmax;
+                args.p0 = *r.payload->p0;
+                args.p1 = *r.payload->p1;
 
-                fake::ProgramState* (*fakePrepareMiss)();
-                fakePrepareMiss
-                        = (fake::ProgramState* (*)())missProg->fakePrepareMissSym;
-
-                void (*fakeResetPreviousProgramState)();
-                fakeResetPreviousProgramState
-                    = (void (*)())missProg->fakeResetPreviousProgramStateSym;
-
-                fake::ProgramState* state = fakePrepareMiss();
-                state->worldRayOrigin[0] = rayOrigin.x;
-                state->worldRayOrigin[1] = rayOrigin.y;
-                state->worldRayOrigin[2] = rayOrigin.z;
-                state->worldRayDirection[0] = rayDirection.x;
-                state->worldRayDirection[1] = rayDirection.y;
-                state->worldRayDirection[2] = rayDirection.z;
-                state->objectRayOrigin[0] = hr.objectRayOrigin.x;
-                state->objectRayOrigin[1] = hr.objectRayOrigin.y;
-                state->objectRayOrigin[2] = hr.objectRayOrigin.z;
-                state->objectRayDirection[0] = hr.objectRayDirection.x;
-                state->objectRayDirection[1] = hr.objectRayDirection.y;
-                state->objectRayDirection[2] = hr.objectRayDirection.z;
-                state->rayTmin = tmin;
-                state->rayTmax = tmax;
-                state->p0 = *r.payload->p0;
-                state->p1 = *r.payload->p1;
-                state->sbtPointer = missProg->dataPtr;
-
-                entryPoint();
-
-                fakeResetPreviousProgramState();
+                fake::callMiss(missProg, args);
             }
         }
     }

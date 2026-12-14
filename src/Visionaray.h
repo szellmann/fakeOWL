@@ -10,7 +10,9 @@
 #include <visionaray/math/forward.h>
 #include <visionaray/math/io.h>
 #include <visionaray/math/matrix.h>
+#include <visionaray/math/intersect.h>
 #include <visionaray/math/primitive.h>
+#include <visionaray/math/ray.h>
 #include <visionaray/bvh.h>
 #include <visionaray/traverse.h>
 
@@ -24,8 +26,60 @@
 #include "Group.h"
 #include "Intersect.h"
 #include "Logging.h"
+#include "ProgramCalls.h"
 #include "Trace.h"
 #include "VarDecl.h"
+
+namespace fake
+{
+    // Ray and hit record types used by the Visionaray backend
+
+    //--- Ray with payload --------------------------------
+
+    struct Payload
+    {
+        // Registers for the "real" payload
+        unsigned* p0;
+        unsigned* p1;
+
+        unsigned rayType;
+
+        unsigned instID;
+
+        OptixVisibilityMask visibilityMask;
+        unsigned rayFlags;
+
+        float tmax;
+
+        visionaray::mat4x3 objectToWorldTransform;
+        visionaray::mat4x3 worldToObjectTransform;
+
+        visionaray::vec3 worldRayOrigin;
+        visionaray::vec3 worldRayDirection;
+    };
+
+    struct Ray : visionaray::basic_ray<float>
+    {
+        Payload* payload;
+    };
+
+    struct HitRecord : visionaray::hit_record<Ray, visionaray::primitive<unsigned>>
+    {
+        unsigned instID = ~0U;
+
+        visionaray::mat4x3 objectToWorldTransform;
+        visionaray::mat4x3 worldToObjectTransform;
+
+        visionaray::vec3 objectRayOrigin;
+        visionaray::vec3 objectRayDirection;
+
+        unsigned hitKind = 0U;
+
+        const Geom* geom = nullptr;
+        OWLGeomKind kind;
+    };
+
+} // fake
 
 namespace visionaray
 {
@@ -102,46 +156,22 @@ namespace visionaray
     {
         fake::Intersect* intersectProg = prim.userGeom->getIntersectProg(r.payload->rayType);
 
-        void (*entryPoint)();
-        entryPoint = (void (*)())intersectProg->entryPointSym;
+        fake::ProgramCallArgs args;
+        args.primID = prim.prim_id;
+        args.instID = r.payload->instID;
+        args.objectToWorldTransform = r.payload->objectToWorldTransform.data();
+        args.worldToObjectTransform = r.payload->worldToObjectTransform.data();
+        args.worldRayOrigin = fake::toVec3f(r.payload->worldRayOrigin);
+        args.worldRayDirection = fake::toVec3f(r.payload->worldRayDirection);
+        args.objectRayOrigin = fake::toVec3f(r.ori);
+        args.objectRayDirection = fake::toVec3f(r.dir);
+        args.rayTmin = r.tmin;
+        args.rayTmax = r.payload->tmax;
+        args.p0 = *r.payload->p0;
+        args.p1 = *r.payload->p1;
 
-        fake::ProgramState* (*fakePrepareIntersection)();
-        fakePrepareIntersection
-                = (fake::ProgramState* (*)())intersectProg->fakePrepareIntersectionSym;
-
-        fake::IntersectionResult* (*fakeGetIntersectionResult)();
-        fakeGetIntersectionResult
-                = (fake::IntersectionResult* (*)())intersectProg->fakeGetIntersectionResultSym;
-
-        fake::ProgramState* state = fakePrepareIntersection();
-        state->primID = prim.prim_id;
-        state->instID = r.payload->instID;
-        for (int i = 0; i < 12; ++i)
-        {
-            state->objectToWorldTransform[i] = r.payload->objectToWorldTransform.data()[i];
-            state->worldToObjectTransform[i] = r.payload->worldToObjectTransform.data()[i];
-        }
-        state->worldRayOrigin[0] = r.payload->worldRayOrigin.x;
-        state->worldRayOrigin[1] = r.payload->worldRayOrigin.y;
-        state->worldRayOrigin[2] = r.payload->worldRayOrigin.z;
-        state->worldRayDirection[0] = r.payload->worldRayDirection.x;
-        state->worldRayDirection[1] = r.payload->worldRayDirection.y;
-        state->worldRayDirection[2] = r.payload->worldRayDirection.z;
-        state->objectRayOrigin[0] = r.ori.x;
-        state->objectRayOrigin[1] = r.ori.y;
-        state->objectRayOrigin[2] = r.ori.z;
-        state->objectRayDirection[0] = r.dir.x;
-        state->objectRayDirection[1] = r.dir.y;
-        state->objectRayDirection[2] = r.dir.z;
-        state->rayTmin = r.tmin;
-        state->rayTmax = r.payload->tmax;
-        state->p0 = *r.payload->p0;
-        state->p1 = *r.payload->p1;
-        state->sbtPointer = prim.userGeom->dataPtr;
-
-        entryPoint();
-
-        fake::IntersectionResult* res = fakeGetIntersectionResult();
+        fake::IntersectionResult* res
+                = fake::callIntersect(intersectProg, prim.userGeom->dataPtr, args);
 
         fake::HitRecord hr;
         hr.hit = res->wasHit;
