@@ -45,12 +45,29 @@ namespace fake
             if (cull)
                 args->valid[0] = 0;
         }
+
+        // Applies a 3x4 column-major transform
+        inline owl::vec3f transformPoint(const float* m, const owl::vec3f& p)
+        {
+            return { m[0] * p.x + m[3] * p.y + m[6] * p.z + m[9],
+                     m[1] * p.x + m[4] * p.y + m[7] * p.z + m[10],
+                     m[2] * p.x + m[5] * p.y + m[8] * p.z + m[11] };
+        }
+
+        inline owl::vec3f transformVector(const float* m, const owl::vec3f& v)
+        {
+            return { m[0] * v.x + m[3] * v.y + m[6] * v.z,
+                     m[1] * v.x + m[4] * v.y + m[7] * v.z,
+                     m[2] * v.x + m[5] * v.y + m[8] * v.z };
+        }
     } // embree
 
     // Force-inlined into optixTrace(), like the Visionaray backend's
     inline __forceinline__ void traceRay(const Traversable& traversable, const TraceRay& ray, TraceHit& hit)
     {
-        // Not instanced yet: object space is world space
+        // NOTE: like the Visionaray backend, closest-hit and any-hit get
+        // identity transforms, also for instanced hits; whether that is
+        // right is an open question. The object space ray is correct.
         for (int i = 0; i < 12; ++i)
         {
             hit.objectToWorldTransform[i] = (i % 4 == 0) ? 1.f : 0.f;
@@ -100,18 +117,31 @@ namespace fake
         if (rh.hit.geomID == RTC_INVALID_GEOMETRY_ID)
             return;
 
-        float ndotv = -(rh.hit.Ng_x * ray.direction.x
-                      + rh.hit.Ng_y * ray.direction.y
-                      + rh.hit.Ng_z * ray.direction.z);
+        if (accel.instances != nullptr)
+        {
+            const embree::GroupAccel::Instance& inst = accel.instances[rh.hit.instID[0]];
+            hit.geom = inst.child->geoms[rh.hit.geomID];
+            hit.instID = inst.instID;
+            hit.objectRayOrigin = embree::transformPoint(inst.worldToObjectTransform, ray.origin);
+            hit.objectRayDirection = embree::transformVector(inst.worldToObjectTransform, ray.direction);
+        }
+        else
+        {
+            hit.geom = accel.geoms[rh.hit.geomID];
+            hit.instID = ~0U; // not instanced
+        }
+
+        // Ng is in object space, also for instanced hits
+        float ndotv = -(rh.hit.Ng_x * hit.objectRayDirection.x
+                      + rh.hit.Ng_y * hit.objectRayDirection.y
+                      + rh.hit.Ng_z * hit.objectRayDirection.z);
 
         hit.hit = true;
         hit.t = rh.ray.tfar;
         hit.primID = rh.hit.primID;
-        hit.instID = ~0U; // not instanced
         hit.triangleBarycentricU = rh.hit.u;
         hit.triangleBarycentricV = rh.hit.v;
         hit.hitKind = ndotv >= 0.f ? 0xFE : 0xFF;
-        hit.geom = accel.geoms[rh.hit.geomID];
 
         // Like the Visionaray backend: any-hit runs once, on the closest
         // hit, and its outcome (ignore/terminate) is not evaluated
