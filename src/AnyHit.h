@@ -13,9 +13,5 @@ namespace fake
         std::string entryPointPrefix();
 
         int rayType = 0;
-
-        // Symbol to prepare an intersection program call
-        void* fakePrepareAnyHitSym = nullptr;
-
     };
 } // fake

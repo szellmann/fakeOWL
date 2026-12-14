@@ -55,6 +55,38 @@ namespace fake
         unsigned a7;
     } IntersectionResult;
 
+    /* Per-thread state shared by the host and the device programs. It is
+       owned by libowl (one per thread, for all modules); the host pushes
+       and pops program states, device programs read the top of the stack. */
+    typedef struct
+    {
+        int launchIndex[3];
+        int launchDims[3];
+        unsigned stackPtr;
+        IntersectionResult intersectionResult;
+        ProgramState programStates[128];
+    } ThreadState;
+
+#ifdef _WIN32
+    // MSVC cannot import thread-local data from a DLL, so device programs
+    // reach the state through a function exported from libowl
+    ThreadState* getThreadState();
+
+    inline ThreadState& threadState()
+    {
+        return *getThreadState();
+    }
+#else
+    // Plain __thread (no C++ thread_local): the state is trivially
+    // constructible, so accesses need no initialization wrapper call
+    extern __thread ThreadState threadStateStorage;
+
+    inline ThreadState& threadState()
+    {
+        return threadStateStorage;
+    }
+#endif
+
     typedef struct
     {
         void* currentModule;

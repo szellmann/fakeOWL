@@ -38,14 +38,9 @@ namespace fake
         // Symbol handle of program entry point
         void* entryPointSym = nullptr;
 
-        // Symbol handle of set_launchIndex function
-        void* fakeSetLaunchIndexSym = nullptr;
-
         // Symbol handle of set_launchDims function
-        void* fakeSetLaunchDimsSym = nullptr;
 
         // Symbol to reset the state to the previous program
-        void* fakeResetPreviousProgramStateSym = nullptr;
     };
 
 } // fake

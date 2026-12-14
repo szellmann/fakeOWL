@@ -39,25 +39,16 @@ namespace fake
         void* optixLaunchParamsSym = nullptr;
 
         // Symbol to prepare an intersection program call
-        void* fakePrepareRayGenSym = nullptr;
-
-        // Symbol to prepare an intersection program call
-        void* fakePrepareIntersectionSym = nullptr;
 
         // Symbo to obtain result from intersection program call
-        void* fakeGetIntersectionResultSym = nullptr;
 
         // Symbol to prepare a closest hit program call
-        void* fakePrepareClosestHitSym = nullptr;
 
         // Symbol to prepare a any hit program call
-        void* fakePrepareAnyHitSym = nullptr;
 
         // Symbol to prepare an intersection program call
-        void* fakePrepareMissSym = nullptr;
 
         // Symbol to reset the state to the previous program
-        void* fakeResetPreviousProgramStateSym = nullptr;
 
     private:
 
@@ -69,7 +60,6 @@ namespace fake
             ResourceHandle handle;
         };
         std::vector<ProgramEntry> programEntries;
-
     };
 
 } // fake

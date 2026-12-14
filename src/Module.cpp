@@ -45,48 +45,6 @@ namespace fake
         {
             FAKE_LOG_DBG << "Module has optixLaunchParams";
         }
-
-        fakePrepareRayGenSym = dlsym(handle, "fakePrepareRayGen");
-        if (fakePrepareRayGenSym == nullptr)
-        {
-            FAKE_LOG(fake::logging::Level::Error) << "Missing symbol for fakePrepareRayGen(): " << lib;
-        }
-
-        fakePrepareIntersectionSym = dlsym(handle, "fakePrepareIntersection");
-        if (fakePrepareIntersectionSym == nullptr)
-        {
-            FAKE_LOG(fake::logging::Level::Error) << "Missing symbol for fakePrepareIntersection(): " << lib;
-        }
-
-        fakeGetIntersectionResultSym = dlsym(handle, "fakeGetIntersectionResult");
-        if (fakeGetIntersectionResultSym == nullptr)
-        {
-            FAKE_LOG(fake::logging::Level::Error) << "Missing symbol for fakeGetIntersectionResult(): " << lib;
-        }
-
-        fakePrepareAnyHitSym = dlsym(handle, "fakePrepareAnyHit");
-        if (fakePrepareAnyHitSym == nullptr)
-        {
-            FAKE_LOG(fake::logging::Level::Error) << "Missing symbol for fakePrepareAnyHit(): " << lib;
-        }
-
-        fakePrepareClosestHitSym = dlsym(handle, "fakePrepareClosestHit");
-        if (fakePrepareClosestHitSym == nullptr)
-        {
-            FAKE_LOG(fake::logging::Level::Error) << "Missing symbol for fakePrepareClosestHit(): " << lib;
-        }
-
-        fakePrepareMissSym = dlsym(handle, "fakePrepareMiss");
-        if (fakePrepareMissSym == nullptr)
-        {
-            FAKE_LOG(fake::logging::Level::Error) << "Missing symbol for fakePrepareMiss(): " << lib;
-        }
-
-        fakeResetPreviousProgramStateSym = dlsym(handle, "fakeResetPreviousProgramState");
-        if (fakeResetPreviousProgramStateSym == nullptr)
-        {
-            FAKE_LOG(fake::logging::Level::Error) << "Missing symbol for fakeResetPreviousProgramState(): " << lib;
-        }
     }
 
     Module::~Module()
@@ -129,20 +87,15 @@ namespace fake
         if (pt == Program::PtAnyHit)
         {
             program = new AnyHit;
-            AnyHit* ah = (AnyHit*)program;
-            ah->fakePrepareAnyHitSym = fakePrepareAnyHitSym;
         }
         else if (pt == Program::PtClosestHit)
         {
             program = new ClosestHit;
-            ClosestHit* ch = (ClosestHit*)program;
-            ch->fakePrepareClosestHitSym = fakePrepareClosestHitSym;
         }
         else if (pt == Program::PtMiss)
         {
             program = new Miss(sizeOfVarStruct, vars, numVars);
             Miss* missProg = (Miss*)program;
-            missProg->fakePrepareMissSym = fakePrepareMissSym;
 
             // This is rayType order
             miss.push_back(missProg);
@@ -150,15 +103,10 @@ namespace fake
         else if (pt == Program::PtIntersect)
         {
             program = new Intersect;
-            Intersect* isect = (Intersect*)program;
-            isect->fakePrepareIntersectionSym = fakePrepareIntersectionSym;
-            isect->fakeGetIntersectionResultSym = fakeGetIntersectionResultSym;
         }
         else if (pt == Program::PtRayGen)
         {
             program = new RayGen(sizeOfVarStruct, vars, numVars);
-            RayGen* rayGen = (RayGen*)program;
-            rayGen->fakePrepareRayGenSym = fakePrepareRayGenSym;
         }
 
         if (program != nullptr)
@@ -168,7 +116,6 @@ namespace fake
             program->module = this;
             program->type = pt;
             program->name = name;
-            program->fakeResetPreviousProgramStateSym = fakeResetPreviousProgramStateSym;
             programEntries.push_back({pt, program->resourceHandle});
 
             FAKE_LOG_DBG << "Success!";

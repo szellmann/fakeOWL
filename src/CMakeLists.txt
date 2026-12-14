@@ -52,6 +52,7 @@ set(SOURCES
     Params.cpp
     Program.cpp
     RayGen.cpp
+    ThreadState.cpp
     Resource.cpp
     Texture.cpp
     Trace.cpp

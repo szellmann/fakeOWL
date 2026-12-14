@@ -29,9 +29,6 @@ namespace fake
 
         entryPointSym = dlsym(module->handle, s.c_str());
 
-        fakeSetLaunchIndexSym = dlsym(module->handle, "fakeSetLaunchIndex");
-        fakeSetLaunchDimsSym = dlsym(module->handle, "fakeSetLaunchDims");
-
         if (entryPointSym != nullptr)
             FAKE_LOG_DBG << "Success!";
         else
@@ -40,6 +37,6 @@ namespace fake
 
     bool Program::isValid() const
     {
-        return entryPointSym && fakeSetLaunchIndexSym && fakeSetLaunchDimsSym;
+        return entryPointSym != nullptr;
     }
 } // fake

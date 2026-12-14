@@ -9,6 +9,7 @@
 #include "Logging.h"
 #include "Module.h"
 #include "Params.h"
+#include "ProgramCalls.h"
 #include "RayGen.h"
 #include "Trace.h"
 
@@ -47,29 +48,23 @@ namespace fake
                 void (*entryPoint)();
                 entryPoint = (void (*)())entryPointSym;
 
-                fake::ProgramState* (*fakePrepareRayGen)();
-                fakePrepareRayGen = (fake::ProgramState* (*)())fakePrepareRayGenSym;
+                fake::ThreadState& ts = fake::threadState();
 
-                void (*fakeResetPreviousProgramState)();
-                fakeResetPreviousProgramState
-                        = (void (*)())fakeResetPreviousProgramStateSym;
-
-                void (*fakeSetLaunchIndex)(int, int, int);
-                fakeSetLaunchIndex = (void (*)(int, int, int))fakeSetLaunchIndexSym;
-
-                void (*fakeSetLaunchDims)(int, int, int);
-                fakeSetLaunchDims = (void (*)(int, int, int))fakeSetLaunchDimsSym;
-
-
-                fake::ProgramState* state = fakePrepareRayGen();
+                fake::ProgramState* state
+                        = fake::detail::pushProgramState(ts, fake::PtRayGen);
                 state->sbtPointer = this->dataPtr;
 
-                fakeSetLaunchDims(dims, 1, 1);
+                ts.launchDims[0] = dims;
+                ts.launchDims[1] = 1;
+                ts.launchDims[2] = 1;
 
-                fakeSetLaunchIndex(i, 0, 0);
+                ts.launchIndex[0] = i;
+                ts.launchIndex[1] = 0;
+                ts.launchIndex[2] = 0;
+
                 entryPoint();
 
-                fakeResetPreviousProgramState();
+                fake::detail::popProgramState(ts);
             }
             );
 
@@ -102,28 +97,23 @@ namespace fake
                 void (*entryPoint)();
                 entryPoint = (void (*)())entryPointSym;
 
-                fake::ProgramState* (*fakePrepareRayGen)();
-                fakePrepareRayGen = (fake::ProgramState* (*)())fakePrepareRayGenSym;
+                fake::ThreadState& ts = fake::threadState();
 
-                void (*fakeResetPreviousProgramState)();
-                fakeResetPreviousProgramState
-                        = (void (*)())fakeResetPreviousProgramStateSym;
-
-                void (*fakeSetLaunchIndex)(int, int, int);
-                fakeSetLaunchIndex = (void (*)(int, int, int))fakeSetLaunchIndexSym;
-
-                void (*fakeSetLaunchDims)(int, int, int);
-                fakeSetLaunchDims = (void (*)(int, int, int))fakeSetLaunchDimsSym;
-
-
-                fake::ProgramState* state = fakePrepareRayGen();
+                fake::ProgramState* state
+                        = fake::detail::pushProgramState(ts, fake::PtRayGen);
                 state->sbtPointer = this->dataPtr;
 
-                fakeSetLaunchDims(w, h, 1);
+                ts.launchDims[0] = w;
+                ts.launchDims[1] = h;
+                ts.launchDims[2] = 1;
 
-                fakeSetLaunchIndex(x, y, 0);
+                ts.launchIndex[0] = x;
+                ts.launchIndex[1] = y;
+                ts.launchIndex[2] = 0;
+
                 entryPoint();
-                fakeResetPreviousProgramState();
+
+                fake::detail::popProgramState(ts);
             }
             );
 

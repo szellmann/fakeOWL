@@ -100,6 +100,24 @@ namespace fake
         }
     } // detail
 
+    //--- Program state stack ----------------------------
+
+    namespace detail
+    {
+        inline ProgramState* pushProgramState(ThreadState& ts, ProgramType type)
+        {
+            ts.stackPtr++;
+            ProgramState* state = &ts.programStates[ts.stackPtr];
+            state->type = type;
+            return state;
+        }
+
+        inline void popProgramState(ThreadState& ts)
+        {
+            ts.stackPtr--;
+        }
+    } // detail
+
     //--- Program calls -----------------------------------
 
     // Runs a user geometry's intersection program and returns its result
@@ -110,44 +128,35 @@ namespace fake
         void (*entryPoint)();
         entryPoint = (void (*)())prog->entryPointSym;
 
-        ProgramState* (*fakePrepareIntersection)();
-        fakePrepareIntersection
-                = (ProgramState* (*)())prog->fakePrepareIntersectionSym;
+        ThreadState& ts = threadState();
 
-        IntersectionResult* (*fakeGetIntersectionResult)();
-        fakeGetIntersectionResult
-                = (IntersectionResult* (*)())prog->fakeGetIntersectionResultSym;
+        // Reset the intersection
+        ts.intersectionResult = {};
 
-        ProgramState* state = fakePrepareIntersection();
+        ProgramState* state = detail::pushProgramState(ts, PtIntersect);
         detail::setPrimState(state, args);
         detail::setRayState(state, args);
         state->sbtPointer = sbtPointer;
 
         entryPoint();
 
-        // Side effect: pops the program state
-        return fakeGetIntersectionResult();
+        detail::popProgramState(ts);
+        return &ts.intersectionResult;
     }
 
     inline void callAnyHit(const AnyHit* prog,
                            void* sbtPointer,
                            const ProgramCallArgs& args)
     {
-        if (!prog->fakePrepareAnyHitSym)
+        if (!prog->entryPointSym)
             return;
 
         void (*entryPoint)();
         entryPoint = (void (*)())prog->entryPointSym;
 
-        ProgramState* (*fakePrepareAnyHit)();
-        fakePrepareAnyHit
-                = (ProgramState* (*)())prog->fakePrepareAnyHitSym;
+        ThreadState& ts = threadState();
 
-        void (*fakeResetPreviousProgramState)();
-        fakeResetPreviousProgramState
-                = (void (*)())prog->fakeResetPreviousProgramStateSym;
-
-        ProgramState* state = fakePrepareAnyHit();
+        ProgramState* state = detail::pushProgramState(ts, PtAnyHit);
         detail::setPrimState(state, args);
         detail::setHitState(state, args);
         detail::setRayState(state, args);
@@ -155,7 +164,7 @@ namespace fake
 
         entryPoint();
 
-        fakeResetPreviousProgramState();
+        detail::popProgramState(ts);
     }
 
     inline void callClosestHit(const ClosestHit* prog,
@@ -165,15 +174,9 @@ namespace fake
         void (*entryPoint)();
         entryPoint = (void (*)())prog->entryPointSym;
 
-        ProgramState* (*fakePrepareClosestHit)();
-        fakePrepareClosestHit
-                = (ProgramState* (*)())prog->fakePrepareClosestHitSym;
+        ThreadState& ts = threadState();
 
-        void (*fakeResetPreviousProgramState)();
-        fakeResetPreviousProgramState
-                = (void (*)())prog->fakeResetPreviousProgramStateSym;
-
-        ProgramState* state = fakePrepareClosestHit();
+        ProgramState* state = detail::pushProgramState(ts, PtClosestHit);
         detail::setPrimState(state, args);
         detail::setHitState(state, args);
         detail::setRayState(state, args);
@@ -181,31 +184,23 @@ namespace fake
 
         entryPoint();
 
-        fakeResetPreviousProgramState();
+        detail::popProgramState(ts);
     }
 
-    // Miss programs only see the ray, not the prim/hit fields
     inline void callMiss(const Miss* prog,
                          const ProgramCallArgs& args)
     {
         void (*entryPoint)();
         entryPoint = (void (*)())prog->entryPointSym;
 
-        ProgramState* (*fakePrepareMiss)();
-        fakePrepareMiss
-                = (ProgramState* (*)())prog->fakePrepareMissSym;
+        ThreadState& ts = threadState();
 
-        void (*fakeResetPreviousProgramState)();
-        fakeResetPreviousProgramState
-                = (void (*)())prog->fakeResetPreviousProgramStateSym;
-
-        ProgramState* state = fakePrepareMiss();
+        ProgramState* state = detail::pushProgramState(ts, PtMiss);
         detail::setRayState(state, args);
         state->sbtPointer = prog->dataPtr;
 
         entryPoint();
 
-        fakeResetPreviousProgramState();
+        detail::popProgramState(ts);
     }
-
 } // fake
