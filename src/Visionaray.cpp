@@ -14,6 +14,35 @@
 
 namespace visionaray
 {
+    //--- Instance transforms -----------------------------
+
+    // OWL instance transforms are object-to-world: x_world = A x + t.
+    // Visionaray's (index_)bvh_inst inverts top_left(transform) to bring
+    // rays into object space, but top_left() of a mat4x3 returns the
+    // transposed 3x3 part, which placed instances at A^T x + t (the
+    // translation was right, rotations were inverted). Handing Visionaray
+    // the transposed 3x3 part cancels that out. Checked at run time, so
+    // that a fixed top_left() does not get transposed twice.
+    static bool topLeftTransposes()
+    {
+        static const bool transposes = []()
+        {
+            mat4x3 m(vec3(1.f, 2.f, 3.f), vec3(4.f, 5.f, 6.f), vec3(7.f, 8.f, 9.f), vec3(0.f));
+            return !(top_left(m).col0 == m.col0);
+        }();
+        return transposes;
+    }
+
+    static mat4x3 toInstanceTransform(const mat4x3& objectToWorld)
+    {
+        if (!topLeftTransposes())
+            return objectToWorld;
+
+        mat3 a(objectToWorld.col0, objectToWorld.col1, objectToWorld.col2);
+        mat3 at = transpose(a);
+        return mat4x3(at.col0, at.col1, at.col2, objectToWorld.col3);
+    }
+
     //--- Traversable -------------------------------------
 
     fake::TraversableHandle registerTraversable(const index_bvh<UserGeomPrimitive>::bvh_ref& ref)
@@ -224,7 +253,7 @@ namespace visionaray
                 child->worldToObjectTransform = w2o;
 
                 // Create visionaray instance
-                prims[i] = child->inst(asInstanceGroup.transforms[i]);
+                prims[i] = child->inst(toInstanceTransform(asInstanceGroup.transforms[i]));
             }
 
             binned_sah_builder builder;
