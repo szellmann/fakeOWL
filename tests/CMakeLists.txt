@@ -1,7 +1,11 @@
 # Image tests: samples that render without a window are run and their
 # PNGs compared against reference images (references/), with a tolerance
-# for noise, see imgcmp.cpp. Run with ctest (in Release builds; the path
-# tracing samples are slow in Debug).
+# for noise, see imgcmp.cpp. Run with ctest --test-dir <build>/tests (in
+# Release builds; the path tracing samples are slow in Debug).
+
+# Only here: some samples have add_test() calls of their own (from OWL),
+# which would be enabled otherwise (and fail with CMake 4)
+enable_testing()
 
 add_executable(fake_owl_imgcmp imgcmp.cpp)
 target_include_directories(fake_owl_imgcmp PRIVATE ${PROJECT_SOURCE_DIR}/samples/common/3rdParty)

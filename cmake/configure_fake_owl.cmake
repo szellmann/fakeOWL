@@ -30,7 +30,16 @@ macro(fake_owl_compile_and_embed output_var file)
     #set_property(TARGET ${targetName} PROPERTY INTERPROCEDURAL_OPTIMIZATION True)
     #set_property(TARGET ${targetName} PROPERTY COMPILE_FLAGS "-lto")
 
-    set(embedded_file ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/fakeOwl_${targetName}_embedded.c)
+    # One file per configuration only where there are several (Visual
+    # Studio, Xcode): with $<CONFIG> in the path, CMake 4 fails to find the
+    # file when another target's TARGET_FILE (e.g. in add_test()) is
+    # evaluated
+    get_property(multiConfig GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+    if (multiConfig)
+        set(embedded_file ${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/fakeOwl_${targetName}_embedded.c)
+    else()
+        set(embedded_file ${CMAKE_CURRENT_BINARY_DIR}/fakeOwl_${targetName}_embedded.c)
+    endif()
 
     file(
         GENERATE OUTPUT ${embedded_file}
