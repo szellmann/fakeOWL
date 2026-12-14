@@ -1,9 +1,9 @@
 // Copyright 2021-2026 Stefan Zellmann
 // SPDX-License-Identifier: Apache-2.0
 
-#include <cstring>
+#include "BackendParallel.h" // keep on top!
 
-#include "for_each.h"
+#include <cstring>
 
 #include "Context.h"
 #include "Logging.h"
@@ -23,8 +23,6 @@ namespace fake
 
     void RayGen::launch(int dims, Params* params)
     {
-        using namespace visionaray;
-
         FAKE_LOG_DBG << "Launching ray gen program with params: " << name << " (dims=" << dims << ')';
 
         if (!isValid())
@@ -43,7 +41,7 @@ namespace fake
         // Update all traversables to have a pointer to the current module!
         traversablesSetCurrentModule(module);
 
-        visionaray::parallel::for_each(context->threadPool, 0, dims,
+        context->executor->for_each(0, dims,
             [=](int i)
             {
                 void (*entryPoint)();
@@ -80,8 +78,6 @@ namespace fake
 
     void RayGen::launch(int w, int h, Params* params)
     {
-        using namespace visionaray;
-
         FAKE_LOG_DBG << "Launching ray gen program with params: " << name << " (w=" << w << ",h=" << h << ')';
 
         if (!isValid())
@@ -100,7 +96,7 @@ namespace fake
         // Update all traversables to have a pointer to the current module!
         traversablesSetCurrentModule(module);
 
-        visionaray::parallel::for_each(context->threadPool, 0, w, 0, h,
+        context->executor->for_each(0, w, 0, h,
             [=](int x, int y)
             {
                 void (*entryPoint)();

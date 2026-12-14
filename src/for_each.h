@@ -16,10 +16,12 @@
 #include <tbb/blocked_range3d.h>
 #include <tbb/parallel_for.h>
 #endif
+#ifdef FAKE_OWL_BACKEND_VISIONARAY
 // visionaray
 #include "visionaray/detail/parallel_for.h"
 #include "visionaray/detail/thread_pool.h"
 #include "visionaray/math/math.h"
+#endif
 
 namespace visionaray {
   namespace serial {
@@ -59,6 +61,8 @@ namespace visionaray {
     }
   } // serial
 
+#ifdef FAKE_OWL_BACKEND_VISIONARAY
+  // Runs on Visionaray's thread pool
   namespace parallel {
     template <typename Func>
     void for_each(thread_pool &pool,
@@ -92,6 +96,7 @@ namespace visionaray {
     }
 
   } // parallel
+#endif
 
 #ifdef _OPENMP
   namespace omp {

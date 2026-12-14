@@ -1,6 +1,8 @@
 // Copyright 2021-2026 Stefan Zellmann
 // SPDX-License-Identifier: Apache-2.0
 
+#include "BackendParallel.h" // keep on top!
+
 #include <algorithm>
 #include <cstddef>
 
@@ -21,6 +23,7 @@
 namespace fake
 {
     Context::Context(int* deviceIDs, int numDevices)
+        : executor(new Executor)
     {
     }
 

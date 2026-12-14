@@ -5,11 +5,10 @@
 
 #include <cstdint>
 #include <cstddef>
+#include <memory>
 #include <vector>
 
 #include <owl/owl_host.h>
-
-#include "visionaray/detail/thread_pool.h"
 
 #include "Buffer.h"
 #include "Resource.h"
@@ -24,13 +23,15 @@ namespace fake
     class Params;
     class Texture;
 
+    class Executor; // backend, see BackendParallel.h
+
     class Context : public ManagedResource_
     {
     public:
         Context(int* deviceIDs, int numDevices);
        ~Context();
 
-        visionaray::thread_pool threadPool{std::thread::hardware_concurrency()};
+        std::unique_ptr<Executor> executor;
 
         void buildPrograms();
 

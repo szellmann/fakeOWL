@@ -4,7 +4,7 @@
 #pragma once
 
 // Pulls in the trace implementation of the backend this library is built
-// with. Each backend provides, in namespace fake:
+// with (FAKE_OWL_BACKEND). Each backend provides, in namespace fake:
 //
 //   inline __forceinline__ void traceRay(const Traversable& traversable,
 //                                        const TraceRay& ray,
@@ -15,4 +15,8 @@
 // are declared in Trace.h). It must be force-inlined into optixTrace(),
 // see VisionarayTrace.h.
 
+#if defined(FAKE_OWL_BACKEND_VISIONARAY)
 #include "VisionarayTrace.h"
+#else
+#error "No backend selected, set FAKE_OWL_BACKEND in CMake"
+#endif

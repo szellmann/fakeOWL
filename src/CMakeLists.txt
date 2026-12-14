@@ -6,6 +6,7 @@ find_package(Threads)
 set(HEADERS
     Accel.h
     AnyHit.h
+    BackendParallel.h
     BackendTrace.h
     Bounds.h
     Buffer.h
@@ -30,9 +31,7 @@ set(HEADERS
     TextureBackend.h
     Trace.h
     VarDecl.h
-    Visionaray.h
-    VisionarayTrace.h
-    VisionarayTexture.h
+    for_each.h
 )
 
 set(SOURCES
@@ -57,8 +56,6 @@ set(SOURCES
     Texture.cpp
     Trace.cpp
     VarDecl.cpp
-    Visionaray.cpp
-    VisionarayTexture.cpp
 )
 
 set(SOURCES
@@ -67,6 +64,27 @@ set(SOURCES
     owl_ext.cpp
     owl_host.cpp
 )
+
+# Backend: tracing, textures and the parallel loop
+if (FAKE_OWL_BACKEND STREQUAL "visionaray")
+    set(BACKEND_HEADERS
+        Visionaray.h
+        VisionarayParallel.h
+        VisionarayTexture.h
+        VisionarayTrace.h
+    )
+    set(BACKEND_SOURCES
+        Visionaray.cpp
+        VisionarayTexture.cpp
+    )
+    set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_VISIONARAY)
+    set(BACKEND_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/submodules/visionaray/include)
+else()
+    message(FATAL_ERROR "Unknown FAKE_OWL_BACKEND: ${FAKE_OWL_BACKEND} (supported: visionaray)")
+endif()
+
+set(HEADERS ${HEADERS} ${BACKEND_HEADERS})
+set(SOURCES ${SOURCES} ${BACKEND_SOURCES})
 
 set(fakeOwl_LIBRARY owl PARENT_SCOPE)
 add_library(owl ${HEADERS} ${SOURCES})
@@ -80,6 +98,8 @@ target_include_directories(owl INTERFACE
   $<INSTALL_INTERFACE:include/owl>
   $<INSTALL_INTERFACE:include/owl/fakeOwl>
 )
+target_compile_definitions(owl PRIVATE ${BACKEND_DEFINITIONS})
+target_include_directories(owl PRIVATE ${BACKEND_INCLUDE_DIRS})
 add_library(owl::owl ALIAS owl)
 
 # =========================================================
