@@ -32,7 +32,7 @@ namespace fake
         void buildAccel();
         void refitAccel();
 
-        std::shared_ptr<visionaray::GroupBVH> getAccel();
+        Accel::SP getAccel();
 
         // Try to patch this group's BVH into parent(s)
         void optimizeBottomUp();
@@ -41,11 +41,11 @@ namespace fake
         void undoOptimization();
 
     private:
-        std::shared_ptr<visionaray::GroupBVH> bvh;
+        Accel::SP bvh;
         std::vector<Group*> instances;
         std::vector<float> transforms;
         std::vector<uint32_t> instIDs;
-        std::vector<std::shared_ptr<visionaray::GroupBVH>> instanceBVHs;
+        std::vector<Accel::SP> instanceBVHs;
 
         // Potentially store our own accessor here
         const void* ownAccessor = nullptr;

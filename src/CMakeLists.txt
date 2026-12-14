@@ -4,6 +4,7 @@
 find_package(Threads)
 
 set(HEADERS
+    Accel.h
     AnyHit.h
     Bounds.h
     Buffer.h

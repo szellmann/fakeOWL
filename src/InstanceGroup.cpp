@@ -3,10 +3,10 @@
 
 #include <algorithm>
 
-#include "Visionaray.h" // keep on top!
 #include "GeomGroup.h"
 #include "InstanceGroup.h"
 #include "Logging.h"
+#include "Trace.h"
 
 namespace fake
 {
@@ -15,7 +15,7 @@ namespace fake
                                  const uint32_t *initInstanceIDs,
                                  const float    *initTransforms,
                                  OWLMatrixFormat matrixFormat)
-        : bvh(new visionaray::GroupBVH)
+        : bvh(createAccel())
         , instances(numInstances)
         , instIDs(numInstances)
         , transforms(numInstances * 12)
@@ -131,7 +131,7 @@ namespace fake
         buildAccel();
     }
 
-    visionaray::GroupBVH::SP InstanceGroup::getAccel()
+    Accel::SP InstanceGroup::getAccel()
     {
         return bvh;
     }

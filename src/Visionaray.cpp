@@ -50,7 +50,7 @@ namespace visionaray
         traversableHandle = registerTraversable(accessor);
     }
 
-    GroupBVH::GroupBVH(GroupBVH::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs)
+    GroupBVH::GroupBVH(fake::Accel::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs)
     {
         reset(groupBVHs, instIDs, transforms, numGroupBVHs);
 
@@ -83,7 +83,7 @@ namespace visionaray
         asTrianglesGeomGroup.numTrianglesGeoms = numTrianglesGeoms;
     }
 
-    void GroupBVH::reset(GroupBVH::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs)
+    void GroupBVH::reset(fake::Accel::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs)
     {
         asInstanceGroup.bottomLevelBVHs = groupBVHs;
         asInstanceGroup.numBottomLevelBVHs = numGroupBVHs;
@@ -206,8 +206,10 @@ namespace visionaray
 
             for (std::size_t i = 0; i < asInstanceGroup.numBottomLevelBVHs; ++i)
             {
+                GroupBVH* child = static_cast<GroupBVH*>(asInstanceGroup.bottomLevelBVHs[i].get());
+
                 // Set instance id
-                asInstanceGroup.bottomLevelBVHs[i]->instID = asInstanceGroup.instIDs[i];
+                child->instID = asInstanceGroup.instIDs[i];
 
                 // Compute absolute transforms
                 mat3 w2o3(worldToObjectTransform.col0,
@@ -218,11 +220,11 @@ namespace visionaray
                 w2o3 = w2o3 * m3;
                 mat4x3 w2o = { w2o3, worldToObjectTransform.col3 + m.col3 };
                 mat4x3 o2w = { inverse(w2o3), -w2o.col3 };
-                asInstanceGroup.bottomLevelBVHs[i]->objectToWorldTransform = o2w;
-                asInstanceGroup.bottomLevelBVHs[i]->worldToObjectTransform = w2o;
+                child->objectToWorldTransform = o2w;
+                child->worldToObjectTransform = w2o;
 
                 // Create visionaray instance
-                prims[i] = asInstanceGroup.bottomLevelBVHs[i]->inst(asInstanceGroup.transforms[i]);
+                prims[i] = child->inst(asInstanceGroup.transforms[i]);
             }
 
             binned_sah_builder builder;
@@ -285,5 +287,15 @@ namespace visionaray
 
 
 } // visionaray
+
+
+namespace fake
+{
+    Accel::SP createAccel()
+    {
+        return std::make_shared<visionaray::GroupBVH>();
+    }
+
+} // fake
 
 

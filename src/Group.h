@@ -9,12 +9,8 @@
 
 #include <fake/owl.h>
 
+#include "Accel.h"
 #include "Resource.h"
-
-namespace visionaray
-{
-    class GroupBVH;
-}
 
 namespace fake
 {
@@ -25,7 +21,7 @@ namespace fake
         virtual void buildAccel() = 0;
         virtual void refitAccel() = 0;
 
-        virtual std::shared_ptr<visionaray::GroupBVH> getAccel() = 0;
+        virtual Accel::SP getAccel() = 0;
 
         TraversableHandle traversableHandle = { nullptr, nullptr, uint64_t(-1) };
 

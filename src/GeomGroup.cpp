@@ -1,7 +1,6 @@
 // Copyright 2021-2026 Stefan Zellmann
 // SPDX-License-Identifier: Apache-2.0
 
-#include "Visionaray.h" // keep on top!
 #include "GeomGroup.h"
 #include "Logging.h"
 
@@ -9,7 +8,7 @@ namespace fake
 {
     GeomGroup::GeomGroup(OWLGeomKind kind, std::size_t numGeoms, OWLGeom* geoms)
         : kind(kind)
-        , bvh(new visionaray::GroupBVH)
+        , bvh(createAccel())
     {
         this->geoms.resize(numGeoms);
 
@@ -69,7 +68,7 @@ namespace fake
         // }
     }
 
-    visionaray::GroupBVH::SP GeomGroup::getAccel()
+    Accel::SP GeomGroup::getAccel()
     {
         return bvh;
     }

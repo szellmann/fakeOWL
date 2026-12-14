@@ -21,14 +21,14 @@ namespace fake
         void buildAccel();
         void refitAccel();
 
-        std::shared_ptr<visionaray::GroupBVH> getAccel();
+        Accel::SP getAccel();
 
     private:
         OWLGeomKind kind;
 
         std::vector<Geom*> geoms;
 
-        std::shared_ptr<visionaray::GroupBVH> bvh;
+        Accel::SP bvh;
     };
 
 } // fake

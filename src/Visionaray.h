@@ -21,6 +21,7 @@
 
 #include <fake/owl.h>
 
+#include "Accel.h"
 #include "Bounds.h"
 #include "Geom.h"
 #include "Group.h"
@@ -243,7 +244,7 @@ namespace visionaray
 
     //--- GroupBVH ----------------------------------------
 
-    class GroupBVH
+    class GroupBVH : public fake::Accel
     {
     public:
         typedef std::shared_ptr<GroupBVH> SP;
@@ -284,18 +285,15 @@ namespace visionaray
         GroupBVH();
         GroupBVH(fake::UserGeom** userGeoms, std::size_t numUserGeoms);
         GroupBVH(fake::TrianglesGeom** triGeoms, std::size_t numTrianglesGeoms);
-        GroupBVH(GroupBVH::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs);
+        GroupBVH(fake::Accel::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs);
        ~GroupBVH();
 
-        void reset(fake::UserGeom** userGeoms, std::size_t numUserGeoms);
-        void reset(fake::TrianglesGeom** triGeoms, std::size_t numTrianglesGeoms);
-        void reset(GroupBVH::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs);
+        void reset(fake::UserGeom** userGeoms, std::size_t numUserGeoms) override;
+        void reset(fake::TrianglesGeom** triGeoms, std::size_t numTrianglesGeoms) override;
+        void reset(fake::Accel::SP* groupBVHs, unsigned* instIDs, float* transforms, std::size_t numGroupBVHs) override;
 
-        // A handle to retrieve an accessor to this BVH
-        fake::TraversableHandle traversableHandle;
-
-        void build();
-        void refit();
+        void build() override;
+        void refit() override;
 
         Reference::Instance inst(const mat4x3f& trans);
 
@@ -358,8 +356,9 @@ namespace visionaray
             // An instance ID per child group
             std::vector<unsigned> instIDs;
 
-            // The blas's this BVH is created over
-            GroupBVH::SP* bottomLevelBVHs = nullptr;
+            // The blas's this BVH is created over (all GroupBVHs, as they
+            // come from the same backend)
+            fake::Accel::SP* bottomLevelBVHs = nullptr;
 
             // The number of blas's
             std::size_t numBottomLevelBVHs = 0;
