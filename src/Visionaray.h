@@ -249,7 +249,12 @@ namespace visionaray
         {
             struct Instance
             {
-                index_bvh<GroupBVH::Reference>::bvh_inst accessor;
+                bvh<GroupBVH::Reference>::bvh_inst accessor;
+
+                // World-space bounds; computed by us, as Visionaray's
+                // get_bounds() for instances does not know about the
+                // transform compensation (see toInstanceTransform())
+                aabb bounds;
 
                 unsigned instID;
 
@@ -261,17 +266,17 @@ namespace visionaray
 
             struct
             {
-                index_bvh<UserGeomPrimitive>::bvh_ref* accessor = nullptr;
+                bvh<UserGeomPrimitive>::bvh_ref* accessor = nullptr;
             } asUserGeomGroup;
 
             struct
             {
-                index_bvh<TrianglePrimitive>::bvh_ref* accessor = nullptr;
+                bvh<TrianglePrimitive>::bvh_ref* accessor = nullptr;
             } asTrianglesGeomGroup;
 
             struct
             {
-                index_bvh<Instance>::bvh_ref* accessor = nullptr;
+                bvh<Instance>::bvh_ref* accessor = nullptr;
             } asInstanceGroup;
         };
 
@@ -297,7 +302,7 @@ namespace visionaray
 
     private:
         // The top level BVH, dispatches to child BVHs at run time
-        index_bvh<GroupBVH::Reference> topLevelBVH;
+        bvh<GroupBVH::Reference> topLevelBVH;
 
         // An accessor to the BVH
         Accessor accessor;
@@ -314,10 +319,10 @@ namespace visionaray
         struct
         {
             // The BVH data
-            std::shared_ptr<index_bvh<UserGeomPrimitive>> data = nullptr;
+            std::shared_ptr<bvh<UserGeomPrimitive>> data = nullptr;
 
             // An accessor for the BVH data as user geometry
-            index_bvh<UserGeomPrimitive>::bvh_ref accessor;
+            bvh<UserGeomPrimitive>::bvh_ref accessor;
 
             // Pointer to the geom data
             fake::UserGeom** userGeoms = nullptr;
@@ -329,10 +334,10 @@ namespace visionaray
         struct
         {
             // The BVH data
-            std::shared_ptr<index_bvh<TrianglePrimitive>> data = nullptr;
+            std::shared_ptr<bvh<TrianglePrimitive>> data = nullptr;
 
             // An accessor for the BVH data as user geometry
-            index_bvh<TrianglePrimitive>::bvh_ref accessor;
+            bvh<TrianglePrimitive>::bvh_ref accessor;
 
             // Pointer to the geom data
             fake::TrianglesGeom** trianglesGeoms = nullptr;
@@ -344,7 +349,7 @@ namespace visionaray
         struct
         {
             // The BVH data
-            std::shared_ptr<index_bvh<Reference::Instance>> data = nullptr;
+            std::shared_ptr<bvh<Reference::Instance>> data = nullptr;
 
             // An instance transform per child group
             std::vector<mat4x3f> transforms;
@@ -360,7 +365,7 @@ namespace visionaray
             std::size_t numBottomLevelBVHs = 0;
 
             // An accessor for the BVH data as user geometry
-            index_bvh<Reference::Instance>::bvh_ref accessor;
+            bvh<Reference::Instance>::bvh_ref accessor;
         } asInstanceGroup;
     };
 
@@ -395,7 +400,7 @@ namespace visionaray
 
     inline aabb get_bounds(const GroupBVH::Reference::Instance& bvh)
     {
-        return get_bounds(bvh.accessor);
+        return bvh.bounds;
     }
 
     inline void split_primitive(aabb& L, aabb& R, float plane, int axis, GroupBVH::Reference::Instance const& bvh)
