@@ -49,8 +49,10 @@ jobs:
         curl -sSL -o tbb.tgz "https://github.com/uxlfoundation/oneTBB/releases/download/v${TBB_VERSION}/oneapi-tbb-${TBB_VERSION}-lin.tgz"
         mkdir embree && tar xzf embree.tar.gz -C embree
         tar xzf tbb.tgz
-        # Environment path lists use ':' on Linux
-        echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/deps/embree:$RUNNER_TEMP/deps/oneapi-tbb-${TBB_VERSION}" >> "$GITHUB_ENV"
+        # The package has its CMake config in lib64/, which CMake does not
+        # search on Debian/Ubuntu, so point to it directly
+        echo "embree_DIR=$RUNNER_TEMP/deps/embree/lib64/cmake/embree-${EMBREE_VERSION}" >> "$GITHUB_ENV"
+        echo "CMAKE_PREFIX_PATH=$RUNNER_TEMP/deps/oneapi-tbb-${TBB_VERSION}" >> "$GITHUB_ENV"
         echo "LD_LIBRARY_PATH=$RUNNER_TEMP/deps/oneapi-tbb-${TBB_VERSION}/lib/intel64/gcc4.8:$RUNNER_TEMP/deps/embree/lib64:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
 
     - name: Install Embree and TBB (macOS)
