@@ -19,6 +19,7 @@
 
 // public owl API
 #include <owl/owl.h>
+#include "owl/owl_ext.h"
 // our device-side data structures
 #include "GeomTypes.h"
 // external helper stuff for image output
@@ -178,12 +179,12 @@ int main(int ac, char **av)
   LOG("building geometries ...");
 
   OWLBuffer frameBuffer
-    = owlHostPinnedBufferCreate(context,OWL_INT,fbSize.x*fbSize.y);
+    = owlBufferCreateEXT(context,OWL_INT,fbSize.x*fbSize.y,nullptr);
 
   // ----------- metal -----------
   OWLBuffer metalSpheresBuffer
-    = owlDeviceBufferCreate(context,OWL_USER_TYPE(metalSpheres[0]),
-                            metalSpheres.size(),metalSpheres.data());
+    = owlBufferCreateEXT(context,OWL_USER_TYPE(metalSpheres[0]),
+                         metalSpheres.size(),metalSpheres.data());
   OWLGeom metalSpheresGeom
     = owlGeomCreate(context,metalSpheresGeomType);
   owlGeomSetPrimCount(metalSpheresGeom,metalSpheres.size());
@@ -191,8 +192,8 @@ int main(int ac, char **av)
 
   // ----------- lambertian -----------
   OWLBuffer lambertianSpheresBuffer
-    = owlDeviceBufferCreate(context,OWL_USER_TYPE(lambertianSpheres[0]),
-                            lambertianSpheres.size(),lambertianSpheres.data());
+    = owlBufferCreateEXT(context,OWL_USER_TYPE(lambertianSpheres[0]),
+                         lambertianSpheres.size(),lambertianSpheres.data());
   OWLGeom lambertianSpheresGeom
     = owlGeomCreate(context,lambertianSpheresGeomType);
   owlGeomSetPrimCount(lambertianSpheresGeom,lambertianSpheres.size());
@@ -200,8 +201,8 @@ int main(int ac, char **av)
 
   // ----------- dielectric -----------
   OWLBuffer dielectricSpheresBuffer
-    = owlDeviceBufferCreate(context,OWL_USER_TYPE(dielectricSpheres[0]),
-                            dielectricSpheres.size(),dielectricSpheres.data());
+    = owlBufferCreateEXT(context,OWL_USER_TYPE(dielectricSpheres[0]),
+                         dielectricSpheres.size(),dielectricSpheres.data());
   OWLGeom dielectricSpheresGeom
     = owlGeomCreate(context,dielectricSpheresGeomType);
   owlGeomSetPrimCount(dielectricSpheresGeom,dielectricSpheres.size());
