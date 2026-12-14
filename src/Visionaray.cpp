@@ -101,11 +101,14 @@ namespace visionaray
 
     //--- Geometry BVHs ----------------------------------
 
-    // Builds a binary BVH and collapses it into a wide one
+    // Builds a binary BVH and collapses it into a wide one. maxLeafSize -1
+    // means Visionaray's default (4): right for triangles, which wide BVHs
+    // test 4 or 8 at a time; user geometry needs 1, as every primitive in
+    // a leaf costs a call of the user's intersection program.
     template <typename P>
-    static GeomBVH<P> buildGeomBVH(binned_sah_builder& builder, aligned_vector<P>& prims)
+    static GeomBVH<P> buildGeomBVH(binned_sah_builder& builder, aligned_vector<P>& prims, int maxLeafSize = -1)
     {
-        bvh<P> binary = builder.build(bvh<P>{}, prims.data(), prims.size());
+        bvh<P> binary = builder.build(bvh<P>{}, prims.data(), prims.size(), maxLeafSize, maxLeafSize);
 
         GeomBVH<P> wide;
 
@@ -253,7 +256,7 @@ namespace visionaray
             builder.enable_spatial_splits(false);
 
             std::cout << "Building BVH...\n";
-            *asUserGeomGroup.data = buildGeomBVH(builder, prims);
+            *asUserGeomGroup.data = buildGeomBVH(builder, prims, 1);
             std::cout << "Done!\n";
 
             asUserGeomGroup.accessor = asUserGeomGroup.data->ref();
@@ -344,7 +347,8 @@ namespace visionaray
             builder.enable_spatial_splits(false);
 
             std::cout << "Building BVH...\n";
-            *asInstanceGroup.data = builder.build(bvh<Reference::Instance>{}, prims.data(), prims.size());
+            // One instance per leaf: each costs a traversal of its own BVH
+            *asInstanceGroup.data = builder.build(bvh<Reference::Instance>{}, prims.data(), prims.size(), 1, 1);
             std::cout << "Done!\n";
 
             asInstanceGroup.accessor = asInstanceGroup.data->ref();
