@@ -95,6 +95,45 @@ inline owl::vec3f optixTransformNormalFromObjectToWorldSpace(owl::vec3f normal)
     return owl::xfmNormal(l, normal);
 }
 
+namespace fake
+{
+    // 3x4 column-major transform (as optixGetXXXTransformMatrix()) applied
+    // to a point (with translation) or a vector (without)
+    inline owl::vec3f xfmPoint(const float m[12], owl::vec3f p)
+    {
+        return { m[0] * p.x + m[3] * p.y + m[6] * p.z + m[9],
+                 m[1] * p.x + m[4] * p.y + m[7] * p.z + m[10],
+                 m[2] * p.x + m[5] * p.y + m[8] * p.z + m[11] };
+    }
+
+    inline owl::vec3f xfmVector(const float m[12], owl::vec3f v)
+    {
+        return { m[0] * v.x + m[3] * v.y + m[6] * v.z,
+                 m[1] * v.x + m[4] * v.y + m[7] * v.z,
+                 m[2] * v.x + m[5] * v.y + m[8] * v.z };
+    }
+}
+
+inline owl::vec3f optixTransformPointFromObjectToWorldSpace(owl::vec3f point)
+{
+    return fake::xfmPoint(fake::currentProgramState().objectToWorldTransform, point);
+}
+
+inline owl::vec3f optixTransformPointFromWorldToObjectSpace(owl::vec3f point)
+{
+    return fake::xfmPoint(fake::currentProgramState().worldToObjectTransform, point);
+}
+
+inline owl::vec3f optixTransformVectorFromObjectToWorldSpace(owl::vec3f vec)
+{
+    return fake::xfmVector(fake::currentProgramState().objectToWorldTransform, vec);
+}
+
+inline owl::vec3f optixTransformVectorFromWorldToObjectSpace(owl::vec3f vec)
+{
+    return fake::xfmVector(fake::currentProgramState().worldToObjectTransform, vec);
+}
+
 inline owl::vec3f optixGetWorldRayOrigin()
 {
     return {
