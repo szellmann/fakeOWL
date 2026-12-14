@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 option(BUILD_SHARED_LIBS "Build all libraries as shared libraries instead of static" ON)
 option(FAKE_OWL_BUILD_SAMPLES "Build the Samples?" OFF)
+option(FAKE_OWL_BUILD_TESTS "Build the image tests? (needs the samples)" OFF)
 
 # Ray tracing backend: decides tracing, textures and the parallel loop
 set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray|embree)")
@@ -54,4 +55,13 @@ if (FAKE_OWL_BUILD_SAMPLES)
   # add_subdirectory(samples/owlDVR)
   # add_subdirectory(samples/owlPhotonMapping)
   # add_subdirectory(samples/owlptdvr)
+endif()
+
+#--- tests ------------------------------------------------
+if (FAKE_OWL_BUILD_TESTS)
+  if (NOT FAKE_OWL_BUILD_SAMPLES)
+    message(FATAL_ERROR "FAKE_OWL_BUILD_TESTS needs FAKE_OWL_BUILD_SAMPLES=ON")
+  endif()
+  enable_testing()
+  add_subdirectory(tests)
 endif()
