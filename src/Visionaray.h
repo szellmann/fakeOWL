@@ -444,6 +444,12 @@ namespace visionaray
 
     static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference& bvh)
     {
+        // Visionaray's traversal of the levels above passes every primitive
+        // (here: a group's BVH) the ray as it came in, so start from the
+        // closest hit found so far, e.g. in another instance (t is the same
+        // in all spaces, instance transforms don't normalize directions)
+        r.tmax = min(r.tmax, r.payload->tmax);
+
         if (bvh.asUserGeomGroup.accessor)
         {
             default_intersector isect;
@@ -475,6 +481,9 @@ namespace visionaray
 
             if (!hr.hit)
                 return {};
+
+            // Update, like user geometry does (and OptiX)
+            r.payload->tmax = hr.t;
 
             HitRecord result = makeHitRecord(r, hr, group.trianglesGeoms[hr.geom_id], OWL_GEOM_TRIANGLES);
             vec3 n = group.normals[group.normalsOffsets[hr.geom_id] + hr.prim_id];
