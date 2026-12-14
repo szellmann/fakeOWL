@@ -24,7 +24,7 @@ That's mostly it. _Some_ platform-specific CUDA stuff works, but most of it (obv
 OWL compatibility
 -----------------
 
-fakeOwl tracks stable OWL releases; the basis for new fakeOwl versions form the public header files under [include/owl/](https://github.com/NVIDIA/OWL/tree/main/include/owl). The current fakeOwl version is based on the commit `c1c296c5c7dc00691c309ea4c609797e1bde8c49` (OWL main as of Wed Jun 17 12:28:56 2026 -0600). See [fake/version.h](/include/owl/fakeOwl/fake/version.h) for details.
+fakeOwl tracks stable OWL releases; the basis for new fakeOwl versions form the public header files under [include/owl/](https://github.com/NVIDIA/OWL/tree/main/include/owl). The current fakeOwl version is based on the commit `a701aecccfb6a6081f3b114bcabb1640b6d39ab0` (OWL main as of Thu Nov 12 08:50:50 2026 -0700). See [fake/version.h](/include/owl/fakeOwl/fake/version.h) for details.
 
 License
 -------
