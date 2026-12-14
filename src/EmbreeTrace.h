@@ -20,13 +20,6 @@ namespace fake
 {
     namespace embree
     {
-        // Ray query context handed to filter functions
-        struct QueryContext
-        {
-            RTCRayQueryContext context; // must be first
-            unsigned rayFlags;
-        };
-
         // Implements OPTIX_RAY_FLAG_CULL_{BACK,FRONT}_FACING_TRIANGLES.
         // Like the Visionaray backend, front-facing means the ray hits the
         // side cross(v1-v0, v2-v0) points to; Embree's Ng has that same
@@ -39,8 +32,9 @@ namespace fake
                           + RTCHitN_Ng_y(args->hit, args->N, 0) * RTCRayN_dir_y(args->ray, args->N, 0)
                           + RTCHitN_Ng_z(args->hit, args->N, 0) * RTCRayN_dir_z(args->ray, args->N, 0));
 
-            bool cull = (ctx->rayFlags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES) && ndotv < 0.f;
-            cull     |= (ctx->rayFlags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) && ndotv >= 0.f;
+            unsigned rayFlags = ctx->ray->rayFlags;
+            bool cull = (rayFlags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES) && ndotv < 0.f;
+            cull     |= (rayFlags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) && ndotv >= 0.f;
 
             if (cull)
                 args->valid[0] = 0;
@@ -100,7 +94,8 @@ namespace fake
 
         embree::QueryContext ctx;
         rtcInitRayQueryContext(&ctx.context);
-        ctx.rayFlags = ray.rayFlags;
+        ctx.ray = &ray;
+        ctx.accel = &accel;
 
         RTCIntersectArguments args;
         rtcInitIntersectArguments(&args);
@@ -117,9 +112,12 @@ namespace fake
         if (rh.hit.geomID == RTC_INVALID_GEOMETRY_ID)
             return;
 
+        bool userGeometry = accel.userGeometry;
+
         if (accel.instances != nullptr)
         {
             const embree::GroupAccel::Instance& inst = accel.instances[rh.hit.instID[0]];
+            userGeometry = inst.child->userGeometry;
             hit.geom = inst.child->geoms[rh.hit.geomID];
             hit.instID = inst.instID;
             hit.objectRayOrigin = embree::transformPoint(inst.worldToObjectTransform, ray.origin);
@@ -141,7 +139,8 @@ namespace fake
         hit.primID = rh.hit.primID;
         hit.triangleBarycentricU = rh.hit.u;
         hit.triangleBarycentricV = rh.hit.v;
-        hit.hitKind = ndotv >= 0.f ? 0xFE : 0xFF;
+        // Like the Visionaray backend: user geometry hits report hitKind 0
+        hit.hitKind = userGeometry ? 0U : (ndotv >= 0.f ? 0xFE : 0xFF);
 
         // Like the Visionaray backend: any-hit runs once, on the closest
         // hit, and its outcome (ignore/terminate) is not evaluated

@@ -9,6 +9,7 @@
 #include <embree4/rtcore.h>
 
 #include "Accel.h"
+#include "Trace.h"
 
 namespace fake
 {
@@ -21,10 +22,9 @@ namespace fake
 
         // Embree backend accel: one Embree scene per group.
         //
-        // Supported so far: groups of triangle geometries, and instance
-        // groups over those (one level of instancing). User geometry and
-        // nested instance groups are reported as errors and stay empty, so
-        // rays traced against them miss.
+        // Supported: groups of triangle or user geometries, and instance
+        // groups over those (one level of instancing). Nested instance
+        // groups are reported as errors and skipped.
         class GroupAccel : public fake::Accel
         {
         public:
@@ -40,6 +40,9 @@ namespace fake
 
                 // Instance groups: the instance by Embree geometry ID
                 const Instance* instances = nullptr;
+
+                // Geometry groups: whether the geoms are user geometry
+                bool userGeometry = false;
             };
 
             struct Instance
@@ -50,7 +53,15 @@ namespace fake
                 unsigned instID = ~0U;
 
                 // 3x4, column-major
+                float objectToWorldTransform[12];
                 float worldToObjectTransform[12];
+            };
+
+            // What the user geometry callbacks get per Embree geometry
+            struct UserGeomData
+            {
+                const UserGeom* geom = nullptr;
+                std::vector<RTCBounds> bounds; // per primitive
             };
 
             GroupAccel();
@@ -76,6 +87,11 @@ namespace fake
             TrianglesGeom** trianglesGeoms = nullptr;
             std::size_t numTrianglesGeoms = 0;
 
+            UserGeom** userGeoms = nullptr;
+            std::size_t numUserGeoms = 0;
+
+            std::vector<UserGeomData> userGeomData;
+
             Accel::SP* children = nullptr;
             std::vector<unsigned> instIDs;
             std::vector<float> transforms;
@@ -91,7 +107,19 @@ namespace fake
             void release();
 
             void buildTriangles(RTCDevice device);
+            void buildUserGeoms(RTCDevice device);
             void buildInstances(RTCDevice device);
+        };
+
+        // Ray query context handed to Embree callbacks
+        struct QueryContext
+        {
+            RTCRayQueryContext context; // must be first
+
+            const TraceRay* ray = nullptr;
+
+            // The accel traced against, to map Embree instance IDs
+            const GroupAccel::Reference* accel = nullptr;
         };
     } // embree
 } // fake
