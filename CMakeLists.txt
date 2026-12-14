@@ -12,8 +12,8 @@ option(BUILD_SHARED_LIBS "Build all libraries as shared libraries instead of sta
 option(FAKE_OWL_BUILD_SAMPLES "Build the Samples?" OFF)
 
 # Ray tracing backend: decides tracing, textures and the parallel loop
-set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray)")
-set_property(CACHE FAKE_OWL_BACKEND PROPERTY STRINGS visionaray)
+set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray|embree)")
+set_property(CACHE FAKE_OWL_BACKEND PROPERTY STRINGS visionaray embree)
 
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_SOURCE_DIR}/include/owl)

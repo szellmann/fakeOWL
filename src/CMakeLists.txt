@@ -79,8 +79,22 @@ if (FAKE_OWL_BACKEND STREQUAL "visionaray")
     )
     set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_VISIONARAY)
     set(BACKEND_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/submodules/visionaray/include)
+elseif (FAKE_OWL_BACKEND STREQUAL "embree")
+    find_package(embree 4 REQUIRED)
+    find_package(TBB REQUIRED)
+    set(BACKEND_HEADERS
+        Embree.h
+        EmbreeParallel.h
+        EmbreeTrace.h
+    )
+    set(BACKEND_SOURCES
+        Embree.cpp
+        EmbreeTexture.cpp
+    )
+    set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_EMBREE FAKE_OWL_HAVE_TBB)
+    set(BACKEND_LIBRARIES embree TBB::tbb)
 else()
-    message(FATAL_ERROR "Unknown FAKE_OWL_BACKEND: ${FAKE_OWL_BACKEND} (supported: visionaray)")
+    message(FATAL_ERROR "Unknown FAKE_OWL_BACKEND: ${FAKE_OWL_BACKEND} (supported: visionaray, embree)")
 endif()
 
 set(HEADERS ${HEADERS} ${BACKEND_HEADERS})
@@ -100,6 +114,7 @@ target_include_directories(owl INTERFACE
 )
 target_compile_definitions(owl PRIVATE ${BACKEND_DEFINITIONS})
 target_include_directories(owl PRIVATE ${BACKEND_INCLUDE_DIRS})
+target_link_libraries(owl PRIVATE ${BACKEND_LIBRARIES})
 add_library(owl::owl ALIAS owl)
 
 # =========================================================

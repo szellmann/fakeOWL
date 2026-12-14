@@ -17,6 +17,8 @@
 
 #if defined(FAKE_OWL_BACKEND_VISIONARAY)
 #include "VisionarayTrace.h"
+#elif defined(FAKE_OWL_BACKEND_EMBREE)
+#include "EmbreeTrace.h"
 #else
 #error "No backend selected, set FAKE_OWL_BACKEND in CMake"
 #endif
