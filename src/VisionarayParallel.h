@@ -17,7 +17,7 @@ namespace fake
         template <typename Func>
         void for_each(int32_t xmin, int32_t xmax, Func func)
         {
-            visionaray::parallel::for_each(threadPool, xmin, xmax, func);
+            fake::parallel::for_each(threadPool, xmin, xmax, func);
         }
 
         template <typename Func>
@@ -25,8 +25,8 @@ namespace fake
                       int32_t ymin, int32_t ymax,
                       Func func)
         {
-            visionaray::parallel::for_each(threadPool, xmin, xmax,
-                                           ymin, ymax, func);
+            fake::parallel::for_each(threadPool, xmin, xmax,
+                                     ymin, ymax, func);
         }
 
     private:

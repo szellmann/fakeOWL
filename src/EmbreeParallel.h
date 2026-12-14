@@ -17,7 +17,7 @@ namespace fake
         template <typename Func>
         void for_each(int32_t xmin, int32_t xmax, Func func)
         {
-            visionaray::tbb::for_each(xmin, xmax, func);
+            fake::tbb::for_each(xmin, xmax, func);
         }
 
         template <typename Func>
@@ -25,7 +25,7 @@ namespace fake
                       int32_t ymin, int32_t ymax,
                       Func func)
         {
-            visionaray::tbb::for_each(xmin, xmax, ymin, ymax, func);
+            fake::tbb::for_each(xmin, xmax, ymin, ymax, func);
         }
     };
 } // fake

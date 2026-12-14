@@ -23,7 +23,7 @@
 #include "visionaray/math/math.h"
 #endif
 
-namespace visionaray {
+namespace fake {
   namespace serial {
     template <typename Func>
     void for_each(int32_t xmin, int32_t xmax, Func func)
@@ -64,6 +64,13 @@ namespace visionaray {
 #ifdef FAKE_OWL_BACKEND_VISIONARAY
   // Runs on Visionaray's thread pool
   namespace parallel {
+    using visionaray::thread_pool;
+    using visionaray::parallel_for;
+    using visionaray::tiled_range1d;
+    using visionaray::tiled_range2d;
+    using visionaray::range1d;
+    using visionaray::range2d;
+
     template <typename Func>
     void for_each(thread_pool &pool,
                   int32_t xmin, int32_t xmax,
@@ -129,7 +136,7 @@ namespace visionaray {
 
 #ifdef FAKE_OWL_HAVE_TBB
   // Uses TBB's own task scheduler, no thread pool argument. Note: inside
-  // this namespace, "tbb" names this namespace, so TBB itself is ::tbb.
+  // namespace fake, "tbb" names this namespace, so TBB itself is ::tbb.
   namespace tbb {
     template <typename Func>
     void for_each(int32_t xmin, int32_t xmax, Func func)
@@ -231,7 +238,7 @@ namespace visionaray {
                   Func func)
     {
       dim3 blockSize = 256;
-      dim3 gridSize = div_up(xmax-xmin, (int)blockSize.x);
+      dim3 gridSize = visionaray::div_up(xmax-xmin, (int)blockSize.x);
 
       for_each_kernel<<<gridSize, blockSize, 0, stream>>>(xmin, xmax, func);
     }
@@ -244,8 +251,8 @@ namespace visionaray {
     {
       dim3 blockSize = 64;
       dim3 gridSize(
-              div_up(xmax-xmin, (int)blockSize.x),
-              div_up(ymax-ymin, (int)blockSize.y)
+              visionaray::div_up(xmax-xmin, (int)blockSize.x),
+              visionaray::div_up(ymax-ymin, (int)blockSize.y)
               );
 
       for_each_kernel<<<gridSize, blockSize, 0, stream>>>(xmin, xmax,
@@ -262,9 +269,9 @@ namespace visionaray {
     {
       dim3 blockSize(8, 8, 8);
       dim3 gridSize(
-              div_up(xmax-xmin, (int)blockSize.x),
-              div_up(ymax-ymin, (int)blockSize.y),
-              div_up(zmax-zmin, (int)blockSize.z)
+              visionaray::div_up(xmax-xmin, (int)blockSize.x),
+              visionaray::div_up(ymax-ymin, (int)blockSize.y),
+              visionaray::div_up(zmax-zmin, (int)blockSize.z)
               );
 
       for_each_kernel<<<gridSize, blockSize, 0, stream>>>(xmin, xmax,
@@ -324,7 +331,7 @@ namespace visionaray {
                   Func func)
     {
       dim3 blockSize = 256;
-      dim3 gridSize = div_up(xmax-xmin, (int)blockSize.x);
+      dim3 gridSize = visionaray::div_up(xmax-xmin, (int)blockSize.x);
 
       hipLaunchKernelGGL(
         for_each_kernel<Func>, gridSize, blockSize, 0, stream, xmin, xmax, func);
@@ -338,8 +345,8 @@ namespace visionaray {
     {
       dim3 blockSize = 64;
       dim3 gridSize(
-              div_up(xmax-xmin, (int)blockSize.x),
-              div_up(ymax-ymin, (int)blockSize.y)
+              visionaray::div_up(xmax-xmin, (int)blockSize.x),
+              visionaray::div_up(ymax-ymin, (int)blockSize.y)
               );
 
       hipLaunchKernelGGL(
@@ -356,9 +363,9 @@ namespace visionaray {
     {
       dim3 blockSize(8, 8, 8);
       dim3 gridSize(
-              div_up(xmax-xmin, (int)blockSize.x),
-              div_up(ymax-ymin, (int)blockSize.y),
-              div_up(zmax-zmin, (int)blockSize.z)
+              visionaray::div_up(xmax-xmin, (int)blockSize.x),
+              visionaray::div_up(ymax-ymin, (int)blockSize.y),
+              visionaray::div_up(zmax-zmin, (int)blockSize.z)
               );
 
       hipLaunchKernelGGL(
@@ -368,4 +375,4 @@ namespace visionaray {
   } // hip
 #endif
 
-} // visionaray
+} // fake
