@@ -6,6 +6,7 @@ find_package(Threads)
 set(HEADERS
     Accel.h
     AnyHit.h
+    BackendTrace.h
     Bounds.h
     Buffer.h
     ClosestHit.h
@@ -29,6 +30,7 @@ set(HEADERS
     Trace.h
     VarDecl.h
     Visionaray.h
+    VisionarayTrace.h
     VisionarayTexture.h
 )
 

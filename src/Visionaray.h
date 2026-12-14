@@ -31,7 +31,7 @@
 #include "Trace.h"
 #include "VarDecl.h"
 
-namespace fake
+namespace visionaray
 {
     // Ray and hit record types used by the Visionaray backend
 
@@ -76,18 +76,14 @@ namespace fake
 
         unsigned hitKind = 0U;
 
-        const Geom* geom = nullptr;
+        const fake::Geom* geom = nullptr;
         OWLGeomKind kind;
     };
 
-} // fake
-
-namespace visionaray
-{
     template <typename Cond>
-    inline void update_if(fake::HitRecord& dst, const fake::HitRecord& src, const Cond& cond)
+    inline void update_if(HitRecord& dst, const HitRecord& src, const Cond& cond)
     {
-        using Base = hit_record<fake::Ray, primitive<unsigned>>;
+        using Base = hit_record<Ray, primitive<unsigned>>;
 
         update_if((Base&)dst, (const Base&)src, cond);
         if (cond)
@@ -153,7 +149,7 @@ namespace visionaray
         // TODO: implement this to support SBVHs
     }
 
-    static __forceinline__ fake::HitRecord intersect(fake::Ray r, const UserGeomPrimitive& prim)
+    static __forceinline__ HitRecord intersect(Ray r, const UserGeomPrimitive& prim)
     {
         fake::Intersect* intersectProg = prim.userGeom->getIntersectProg(r.payload->rayType);
 
@@ -174,7 +170,7 @@ namespace visionaray
         fake::IntersectionResult* res
                 = fake::callIntersect(intersectProg, prim.userGeom->dataPtr, args);
 
-        fake::HitRecord hr;
+        HitRecord hr;
         hr.hit = res->wasHit;
         if (hr.hit)
         {
@@ -204,9 +200,9 @@ namespace visionaray
         const fake::TrianglesGeom* trianglesGeom;
     };
 
-    static __forceinline__ fake::HitRecord intersect(fake::Ray r, const TrianglePrimitive& prim)
+    static __forceinline__ HitRecord intersect(Ray r, const TrianglePrimitive& prim)
     {
-        fake::HitRecord result;
+        HitRecord result;
         float ndotv = dot(prim.gn, -r.dir);
         bool cull = (r.payload->rayFlags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES) && ndotv < 0.f;
         cull     |= (r.payload->rayFlags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) && ndotv >= 0.f;
@@ -384,8 +380,8 @@ namespace visionaray
         // TODO: implement this to support SBVHs
     }
 
-    static __forceinline__ fake::HitRecord intersect(fake::Ray r, const GroupBVH::Reference::Instance& bvh);
-    static __forceinline__ fake::HitRecord intersect(fake::Ray r, const GroupBVH::Reference& bvh)
+    static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference::Instance& bvh);
+    static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference& bvh)
     {
         if (bvh.asUserGeomGroup.accessor)
             return closest_hit(r, bvh.asUserGeomGroup.accessor, bvh.asUserGeomGroup.accessor + 1);
@@ -413,7 +409,7 @@ namespace visionaray
         // TODO: implement this to support SBVHs
     }
 
-    static __forceinline__ fake::HitRecord intersect(fake::Ray r, const GroupBVH::Reference::Instance& bvh)
+    static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference::Instance& bvh)
     {
         unsigned prevInstID = r.payload->instID;
         mat4x3 prevO2w = r.payload->objectToWorldTransform;
@@ -423,7 +419,7 @@ namespace visionaray
         r.payload->objectToWorldTransform = bvh.objectToWorldTransform;
         r.payload->worldToObjectTransform = bvh.worldToObjectTransform;
 
-        fake::HitRecord hr = closest_hit(r, &bvh.accessor, &bvh.accessor + 1);
+        HitRecord hr = closest_hit(r, &bvh.accessor, &bvh.accessor + 1);
 
         r.payload->instID = prevInstID;
         r.payload->objectToWorldTransform = prevO2w;

@@ -6,12 +6,62 @@
 #include <cstddef>
 #include <cstdint>
 
+#include <owl/common/math/vec.h>
 #include <owl/owl.h>
 #include <fake/owl.h>
 
 namespace fake
 {
+    class Geom;
     struct Module;
+    struct Traversable;
+
+    //--- Backend trace interface -------------------------
+
+    // A ray as passed to optixTrace()
+    struct TraceRay
+    {
+        owl::vec3f origin;
+        owl::vec3f direction;
+
+        float tmin;
+        float tmax;
+
+        unsigned rayType;
+        uint32_t visibilityMask; // OptixVisibilityMask
+        unsigned rayFlags;
+
+        // Payload registers
+        unsigned* p0;
+        unsigned* p1;
+    };
+
+    // What the backend found; used to call closest-hit or miss
+    struct TraceHit
+    {
+        bool hit = false;
+
+        float t = 0.f;
+
+        unsigned primID = 0;
+        unsigned instID = ~0U;
+
+        float triangleBarycentricU = 0.f;
+        float triangleBarycentricV = 0.f;
+
+        unsigned hitKind = 0;
+
+        // Transforms handed to closest-hit (3x4, column-major)
+        float objectToWorldTransform[12];
+        float worldToObjectTransform[12];
+
+        owl::vec3f objectRayOrigin;
+        owl::vec3f objectRayDirection;
+
+        const Geom* geom = nullptr;
+    };
+
+    // The backend's traceRay() is declared and documented in BackendTrace.h
 
     //--- Traversable -------------------------------------
 

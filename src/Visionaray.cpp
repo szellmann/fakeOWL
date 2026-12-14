@@ -297,5 +297,3 @@ namespace fake
     }
 
 } // fake
-
-
