@@ -175,6 +175,22 @@ namespace air
 
             std::string constant(const Constant* c, unsigned ptrSpace = SpaceDevice)
             {
+                // Splats (LLVM 19 and newer can make vector ConstantInts and
+                // ConstantFPs)
+                if (auto* vt = dyn_cast<FixedVectorType>(c->getType()))
+                    if (isa<ConstantInt>(c) || isa<ConstantFP>(c))
+                    {
+                        const Constant* e = nullptr;
+                        if (auto* ci = dyn_cast<ConstantInt>(c))
+                            e = ConstantInt::get(c->getContext(), ci->getValue());
+                        else
+                            e = ConstantFP::get(c->getContext(), cast<ConstantFP>(c)->getValueAPF());
+                        std::string scalar = type(vt->getElementType()) + " " + constant(e);
+                        std::string s = "<";
+                        for (unsigned i = 0; i < vt->getNumElements(); ++i)
+                            s += (i ? ", " : "") + scalar;
+                        return s + ">";
+                    }
                 if (auto* ci = dyn_cast<ConstantInt>(c))
                 {
                     if (ci->getType()->isIntegerTy(1))
