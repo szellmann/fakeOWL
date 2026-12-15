@@ -10,9 +10,13 @@
 #include <cstring>
 #include <map>
 #include <memory>
+#include <set>
 #include <vector>
 
 #include "Accel.h"
+#include "ClosestHit.h"
+#include "Context.h"
+#include "Geom.h"
 #include "Logging.h"
 #include "Metal.h"
 #include "MetalShared.h"
@@ -21,6 +25,7 @@
 #include "Params.h"
 #include "RayGen.h"
 #include "TextureBackend.h"
+#include "Trace.h"
 
 namespace fake
 {
@@ -154,6 +159,136 @@ namespace fake
             };
         } // namespace
 
+        // Acceleration structure of a group; registers itself as its
+        // traversable's accessor
+        class Accel : public fake::Accel
+        {
+        public:
+            Accel()
+            {
+                fake::Traversable traversable;
+                traversable.accessor = this;
+                traversableHandle = registerTraversable(traversable);
+                live().insert(this);
+            }
+
+            ~Accel()
+            {
+                live().erase(this);
+            }
+
+            // Accessors of traversables may outlive their accels (see
+            // InstanceGroup)
+            static std::set<const Accel*>& live()
+            {
+                static std::set<const Accel*> accels;
+                return accels;
+            }
+
+            void reset(UserGeom**, std::size_t numUserGeoms) override
+            {
+                if (numUserGeoms > 0)
+                    FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: user geometry is not supported yet";
+                geoms.clear();
+                kind = TkNone;
+            }
+
+            void reset(TrianglesGeom** triGeoms, std::size_t numTriGeoms) override
+            {
+                geoms.assign(triGeoms, triGeoms + numTriGeoms);
+                kind = TkTriangles;
+            }
+
+            void reset(Accel::SP*, unsigned*, float*, std::size_t numChildren) override
+            {
+                // A single identity instance is skipped (InstanceGroup)
+                if (numChildren > 1)
+                    FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: instances are not supported yet";
+                geoms.clear();
+                kind = TkNone;
+            }
+
+            void build() override
+            {
+                accel = nil;
+                if (kind != TkTriangles || geoms.empty())
+                    return;
+
+                @autoreleasepool
+                {
+                    // Vertices and indices are copied, as OWL buffers have
+                    // arbitrary offsets and strides
+                    NSMutableArray* descriptors = [NSMutableArray array];
+                    for (TrianglesGeom* geom : geoms)
+                    {
+                        size_t numVertices = geom->getVertexCount();
+                        size_t numTriangles = geom->getIndexCount();
+                        id<MTLBuffer> vertices = [device() newBufferWithLength:std::max<size_t>(numVertices, 1) * 12
+                                                                       options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> indices = [device() newBufferWithLength:std::max<size_t>(numTriangles, 1) * 12
+                                                                      options:MTLResourceStorageModeShared];
+                        float* v = (float*)vertices.contents;
+                        for (size_t i = 0; i < numVertices; ++i)
+                        {
+                            owl::vec3f p = geom->getVertex(i);
+                            v[i * 3] = p.x;
+                            v[i * 3 + 1] = p.y;
+                            v[i * 3 + 2] = p.z;
+                        }
+                        uint32_t* idx = (uint32_t*)indices.contents;
+                        for (size_t i = 0; i < numTriangles; ++i)
+                        {
+                            owl::vec3i t = geom->getIndex(i);
+                            idx[i * 3] = uint32_t(t.x);
+                            idx[i * 3 + 1] = uint32_t(t.y);
+                            idx[i * 3 + 2] = uint32_t(t.z);
+                        }
+
+                        MTLAccelerationStructureTriangleGeometryDescriptor* d
+                                = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                        d.vertexBuffer = vertices;
+                        d.vertexStride = 12;
+                        d.vertexFormat = MTLAttributeFormatFloat3;
+                        d.indexBuffer = indices;
+                        d.indexType = MTLIndexTypeUInt32;
+                        d.triangleCount = numTriangles;
+                        d.opaque = YES;
+                        [descriptors addObject:d];
+                    }
+
+                    MTLPrimitiveAccelerationStructureDescriptor* desc
+                            = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                    desc.geometryDescriptors = descriptors;
+
+                    MTLAccelerationStructureSizes sizes = [device() accelerationStructureSizesWithDescriptor:desc];
+                    accel = [device() newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                    id<MTLBuffer> scratch = [device() newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 1)
+                                                                  options:MTLResourceStorageModePrivate];
+                    id<MTLCommandBuffer> commands = [queue() commandBuffer];
+                    id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
+                    [encoder buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+                    [encoder endEncoding];
+                    [commands commit];
+                    [commands waitUntilCompleted];
+                    if (commands.error != nil)
+                    {
+                        FAKE_LOG(fake::logging::Level::Error) << "Metal acceleration structure build failed: "
+                                                              << commands.error.localizedDescription.UTF8String;
+                        accel = nil;
+                    }
+                }
+            }
+
+            void refit() override
+            {
+                build();
+            }
+
+            TraversableKind kind = TkNone;
+            std::vector<TrianglesGeom*> geoms;
+            id<MTLAccelerationStructure> accel = nil;
+        };
+
         void* loadModule(const char* path)
         {
             @autoreleasepool
@@ -209,6 +344,32 @@ namespace fake
                 size_t rayGenData = data.add(rayGen, memory);
                 size_t paramsData = params != nullptr ? data.add(params, memory) : 0;
 
+                // Traversables with the closest-hit programs and SBT data
+                // of their geometries
+                uint32_t numRayTypes = uint32_t(std::max(rayGen->getContext()->getRayTypeCount(), 1));
+                size_t numTraversables = getNumTraversables();
+                const fake::Traversable* traversables = getTraversableList();
+                size_t traversablesOffset = data.add(nullptr, sizeof(Traversable) * numTraversables);
+                std::vector<const Accel*> accels(numTraversables, nullptr);
+                std::vector<size_t> hitOffsets(numTraversables);
+                std::vector<std::vector<size_t>> geomData(numTraversables);
+                std::map<const Geom*, size_t> geomDataOffsets;
+                for (size_t i = 0; i < numTraversables; ++i)
+                {
+                    const Accel* a = (const Accel*)traversables[i].accessor;
+                    if (a == nullptr || !Accel::live().count(a) || a->accel == nil)
+                        continue;
+                    accels[i] = a;
+                    hitOffsets[i] = data.add(nullptr, sizeof(Record) * a->geoms.size() * numRayTypes);
+                    for (const TrianglesGeom* g : a->geoms)
+                    {
+                        auto it = geomDataOffsets.find(g);
+                        if (it == geomDataOffsets.end())
+                            it = geomDataOffsets.emplace(g, data.add(g, memory)).first;
+                        geomData[i].push_back(it->second);
+                    }
+                }
+
                 id<MTLBuffer> buffer = [device() newBufferWithLength:data.bytes.size()
                                                              options:MTLResourceStorageModeShared];
                 uint64_t base = buffer.gpuAddress;
@@ -219,6 +380,29 @@ namespace fake
                 launch.miss = base + missOffset;
                 launch.numMiss = uint32_t(miss.size());
                 launch.launchParams = params != nullptr ? base + paramsData : 0;
+                launch.traversables = base + traversablesOffset;
+                launch.numTraversables = uint32_t(numTraversables);
+                launch.numRayTypes = numRayTypes;
+                for (size_t i = 0; i < numTraversables; ++i)
+                {
+                    const Accel* a = accels[i];
+                    if (a == nullptr)
+                        continue;
+                    Traversable& t = data.at<Traversable>(traversablesOffset + i * sizeof(Traversable));
+                    t.accel = a->accel.gpuResourceID._impl;
+                    t.kind = a->kind;
+                    t.numGeoms = uint32_t(a->geoms.size());
+                    t.hit = base + hitOffsets[i];
+                    for (size_t g = 0; g < a->geoms.size(); ++g)
+                        for (uint32_t rt = 0; rt < numRayTypes; ++rt)
+                        {
+                            ClosestHit* ch = a->geoms[g]->getClosestHitProg(int(rt));
+                            Record& rec = data.at<Record>(hitOffsets[i] + (g * numRayTypes + rt) * sizeof(Record));
+                            rec.sbtData = base + geomData[i][g];
+                            rec.programId = ch != nullptr && ((Program*)ch)->isValid()
+                                    ? uint32_t(uintptr_t(((Program*)ch)->entryPointSym)) : 0;
+                        }
+                }
                 launch.launchDims[0] = uint32_t(w);
                 launch.launchDims[1] = uint32_t(h);
                 for (size_t i = 0; i < miss.size(); ++i)
@@ -237,6 +421,9 @@ namespace fake
                 [encoder setComputePipelineState:md->pipeline];
                 [encoder setBuffer:buffer offset:launchOffset atIndex:0];
                 [encoder useResource:buffer usage:MTLResourceUsageRead];
+                for (const Accel* a : accels)
+                    if (a != nullptr)
+                        [encoder useResource:a->accel usage:MTLResourceUsageRead];
                 memory.use(encoder);
                 [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), NSUInteger(h), 1)
                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
@@ -251,16 +438,6 @@ namespace fake
             }
         }
 
-        // No geometry yet: groups get an empty accel
-        class Accel : public fake::Accel
-        {
-        public:
-            void reset(UserGeom**, std::size_t) override {}
-            void reset(TrianglesGeom**, std::size_t) override {}
-            void reset(Accel::SP*, unsigned*, float*, std::size_t) override {}
-            void build() override {}
-            void refit() override {}
-        };
     } // metal
 
     Accel::SP createAccel()

@@ -12,6 +12,7 @@
 #include "MetalShared.h"
 
 using namespace metal;
+using namespace metal::raytracing;
 using namespace fake::metal;
 
 namespace
@@ -27,7 +28,20 @@ namespace
         float3 rayDirection;
         float tmin;
         float tmax;
+        // closest-hit
+        uint primID;
+        uint sbtGASIndex;
+        float2 barycentrics;
+        uint hitKind;
     };
+
+    // OptiX ray flags
+    constant uint RayFlagTerminateOnFirstHit = 1u << 2;
+    constant uint RayFlagCullBackFacingTriangles = 1u << 4;
+    constant uint RayFlagCullFrontFacingTriangles = 1u << 5;
+
+    constant uint HitKindTriangleFrontFace = 0xFE;
+    constant uint HitKindTriangleBackFace = 0xFF;
 }
 
 extern "C" void fakeOwlCallProgram(thread void* state, uint id);
@@ -46,14 +60,15 @@ extern "C" float fakeOwlObjectRayDirection(thread void* state, uint dim) { retur
 extern "C" float fakeOwlRayTmin(thread void* state) { return S->tmin; }
 extern "C" float fakeOwlRayTmax(thread void* state) { return S->tmax; }
 
-// No geometry yet: nothing is hit
-extern "C" uint fakeOwlPrimitiveIndex(thread void* state) { return 0; }
-extern "C" uint fakeOwlInstanceId(thread void* state) { return 0; }
+extern "C" uint fakeOwlPrimitiveIndex(thread void* state) { return S->primID; }
+extern "C" uint fakeOwlSbtGASIndex(thread void* state) { return S->sbtGASIndex; }
+extern "C" uint fakeOwlHitKind(thread void* state) { return S->hitKind; }
+extern "C" float fakeOwlTriangleBarycentric(thread void* state, uint i) { return S->barycentrics[i]; }
+extern "C" uint fakeOwlPrimitiveType(thread void* state) { return 0x2531; } // OPTIX_PRIMITIVE_TYPE_TRIANGLE
+
+// No instances yet (as on the CPU without instances)
+extern "C" uint fakeOwlInstanceId(thread void* state) { return ~0u; }
 extern "C" uint fakeOwlInstanceIndex(thread void* state) { return 0; }
-extern "C" uint fakeOwlSbtGASIndex(thread void* state) { return 0; }
-extern "C" uint fakeOwlHitKind(thread void* state) { return 0; }
-extern "C" uint fakeOwlPrimitiveType(thread void* state) { return 0; }
-extern "C" float fakeOwlTriangleBarycentric(thread void* state, uint i) { return 0.f; }
 extern "C" float fakeOwlWorldToObject(thread void* state, uint i) { return (i == 0 || i == 4 || i == 8) ? 1.f : 0.f; }
 extern "C" float fakeOwlObjectToWorld(thread void* state, uint i) { return (i == 0 || i == 4 || i == 8) ? 1.f : 0.f; }
 extern "C" uint fakeOwlAttribute(thread void* state, uint i) { return 0; }
@@ -70,17 +85,54 @@ extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
                              thread void* p0, thread void* p1)
 {
     constant MetalLaunch* launch = S->launch;
-    if (missIndex >= launch->numMiss || launch->miss[missIndex].programId == 0)
-        return;
 
     State sub = *S;
-    sub.sbtData = launch->miss[missIndex].sbtData;
     sub.p0 = (thread uint*)p0;
     sub.p1 = (thread uint*)p1;
     sub.rayOrigin = float3(ox, oy, oz);
     sub.rayDirection = float3(dx, dy, dz);
     sub.tmin = tmin;
     sub.tmax = tmax;
+
+    if (traversable < launch->numTraversables && launch->traversables[traversable].kind == TkTriangles)
+    {
+        device const Traversable& t = launch->traversables[traversable];
+
+        intersector<triangle_data> isect;
+        isect.assume_geometry_type(geometry_type::triangle);
+        isect.force_opacity(forced_opacity::opaque);
+        isect.set_triangle_front_facing_winding(winding::counterclockwise);
+        isect.accept_any_intersection((rayFlags & RayFlagTerminateOnFirstHit) != 0);
+        if (rayFlags & RayFlagCullBackFacingTriangles)
+            isect.set_triangle_cull_mode(triangle_cull_mode::back);
+        else if (rayFlags & RayFlagCullFrontFacingTriangles)
+            isect.set_triangle_cull_mode(triangle_cull_mode::front);
+
+        ray r(sub.rayOrigin, sub.rayDirection, tmin, tmax);
+        intersection_result<triangle_data> hit = isect.intersect(r, t.accel);
+
+        if (hit.type == intersection_type::triangle)
+        {
+            uint rayType = sbtOffset;
+            if (hit.geometry_id >= t.numGeoms || rayType >= launch->numRayTypes)
+                return;
+            device const Record& rec = t.hit[hit.geometry_id * launch->numRayTypes + rayType];
+            if (rec.programId == 0)
+                return;
+            sub.sbtData = rec.sbtData;
+            sub.tmax = hit.distance;
+            sub.primID = hit.primitive_id;
+            sub.sbtGASIndex = hit.geometry_id;
+            sub.barycentrics = hit.triangle_barycentric_coord;
+            sub.hitKind = hit.triangle_front_facing ? HitKindTriangleFrontFace : HitKindTriangleBackFace;
+            fakeOwlCallProgram(&sub, rec.programId);
+            return;
+        }
+    }
+
+    if (missIndex >= launch->numMiss || launch->miss[missIndex].programId == 0)
+        return;
+    sub.sbtData = launch->miss[missIndex].sbtData;
     fakeOwlCallProgram(&sub, launch->miss[missIndex].programId);
 }
 
