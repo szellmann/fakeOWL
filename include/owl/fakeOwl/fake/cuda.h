@@ -112,18 +112,31 @@ inline uint64_t clock64()
 #endif
 }
 
-#if 0
-// TODO: need to define CUDA_ARCH in fake_owl_compile_and_embed
-template <typename T> inline T min(const T& x, const T& y) { return x < y ? x : y; }
-template <typename T> inline T max(const T& x, const T& y) { return x < y ? y : x; }
-inline float __saturatef(const float &f) { return min(1.f,max(0.f,f)); }
-#else
 inline float __saturatef(const float &f)
 {
     auto min = [](float x, float y) { return x < y ? x : y; };
     auto max = [](float x, float y) { return x < y ? y : x; };
     return min(1.f,max(0.f,f));
 }
+
+#ifdef __CUDA_ARCH__
+// Device code: CUDA's global min() and max() overloads
+#define FAKE_CUDA_MINMAX(T1, T2, R)                                       \
+    inline R min(T1 a, T2 b) { return (R)a < (R)b ? (R)a : (R)b; }        \
+    inline R max(T1 a, T2 b) { return (R)a < (R)b ? (R)b : (R)a; }
+FAKE_CUDA_MINMAX(int, int, int)
+FAKE_CUDA_MINMAX(unsigned int, unsigned int, unsigned int)
+FAKE_CUDA_MINMAX(int, unsigned int, unsigned int)
+FAKE_CUDA_MINMAX(unsigned int, int, unsigned int)
+FAKE_CUDA_MINMAX(long, long, long)
+FAKE_CUDA_MINMAX(unsigned long, unsigned long, unsigned long)
+FAKE_CUDA_MINMAX(long long, long long, long long)
+FAKE_CUDA_MINMAX(unsigned long long, unsigned long long, unsigned long long)
+FAKE_CUDA_MINMAX(float, float, float)
+FAKE_CUDA_MINMAX(double, double, double)
+FAKE_CUDA_MINMAX(float, double, double)
+FAKE_CUDA_MINMAX(double, float, double)
+#undef FAKE_CUDA_MINMAX
 #endif
 
 inline float saturate(const float &f) { return __saturatef(f); }
@@ -615,6 +628,57 @@ inline int atomicAdd(int* addr, int val)
     return __atomic_fetch_add(addr, val, __ATOMIC_RELAXED);
 #endif
 }
+
+namespace fake
+{
+    // Atomically replaces *addr with op(*addr, val); returns the old value
+    template <typename T, typename Op>
+    inline T atomicUpdate(T* addr, T val, Op op)
+    {
+        static_assert(sizeof(T) == 4 || sizeof(T) == 8, "32 or 64 bit types only");
+#ifdef _MSC_VER
+        if constexpr (sizeof(T) == 4)
+        {
+            long old = *(volatile long*)addr;
+            for (;;)
+            {
+                long prev = _InterlockedCompareExchange((volatile long*)addr, (long)op((T)old, val), old);
+                if (prev == old)
+                    return (T)old;
+                old = prev;
+            }
+        }
+        else
+        {
+            __int64 old = *(volatile __int64*)addr;
+            for (;;)
+            {
+                __int64 prev = _InterlockedCompareExchange64((volatile __int64*)addr, (__int64)op((T)old, val), old);
+                if (prev == old)
+                    return (T)old;
+                old = prev;
+            }
+        }
+#else
+        T old = __atomic_load_n(addr, __ATOMIC_RELAXED);
+        while (!__atomic_compare_exchange_n(addr, &old, op(old, val), true, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+        {
+        }
+        return old;
+#endif
+    }
+}
+
+#define FAKE_CUDA_ATOMIC_MINMAX(T)                                                        \
+    inline T atomicMin(T* addr, T val)                                                    \
+    { return fake::atomicUpdate(addr, val, [](T a, T b) { return b < a ? b : a; }); }     \
+    inline T atomicMax(T* addr, T val)                                                    \
+    { return fake::atomicUpdate(addr, val, [](T a, T b) { return a < b ? b : a; }); }
+FAKE_CUDA_ATOMIC_MINMAX(int)
+FAKE_CUDA_ATOMIC_MINMAX(unsigned int)
+FAKE_CUDA_ATOMIC_MINMAX(long long)
+FAKE_CUDA_ATOMIC_MINMAX(unsigned long long)
+#undef FAKE_CUDA_ATOMIC_MINMAX
 
 // ------------------------------------------------------------------
 // CUDA texture functions

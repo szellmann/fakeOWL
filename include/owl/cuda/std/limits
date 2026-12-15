@@ -2,3 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #pragma once
+
+// What OWL's math headers use from libcu++'s <cuda/std/limits>
+
+#include <limits>
+
+namespace cuda
+{
+    namespace std
+    {
+        using ::std::numeric_limits;
+    } // std
+} // cuda

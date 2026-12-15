@@ -19,8 +19,19 @@ macro(fake_owl_compile_and_embed output_var file)
 
     add_library(${targetName} SHARED ${file})
     set_target_properties(${targetName} PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
-    # TODO: make this work:
-    #target_compile_definitions(${targetName} PUBLIC __CUDA_ARCH__)
+    # Compile like nvcc's device pass: with __CUDA_ARCH__ defined, and with
+    # (fakeOwl's) cuda_runtime.h included first, so that it comes before
+    # any header that checks __CUDACC__ or __CUDA_ARCH__
+    set(fakeOwlCudaArch 600)
+    if (DEFINED FAKE_OWL_CUDA_ARCH)
+        set(fakeOwlCudaArch ${FAKE_OWL_CUDA_ARCH})
+    endif()
+    target_compile_definitions(${targetName} PRIVATE __CUDA_ARCH__=${fakeOwlCudaArch})
+    if (MSVC)
+        target_compile_options(${targetName} PRIVATE /FIcuda_runtime.h)
+    else()
+        target_compile_options(${targetName} PRIVATE "SHELL:-include cuda_runtime.h")
+    endif()
     set_target_properties(${targetName} PROPERTIES LINKER_LANGUAGE "CXX")
     set_source_files_properties(${targetName} PROPERTIES LANGUAGE "CXX")
     target_link_libraries(${targetName} ${fakeOwl_LIBRARY} ${ARG_LINK_LIBRARIES})
