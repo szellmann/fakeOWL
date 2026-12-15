@@ -190,6 +190,7 @@ install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/owlConfigVersion.cmake
     ${PROJECT_SOURCE_DIR}/cmake/configure_fake_owl.cmake
     ${PROJECT_SOURCE_DIR}/cmake/optix_launch_params_shim.cpp
+    ${PROJECT_SOURCE_DIR}/cmake/nvidia_owl_compat.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/owl
 )
 
