@@ -54,10 +54,19 @@ namespace fake
             FAKE_OWL_GPU_PTR(HitRecord) hit;
             uint32_t numGeoms;
             uint32_t instID; // ~0: not instanced
-            // 3x4, column-major (as optixGet*TransformMatrix())
+            // Instances of instance groups: the group's traversable (hit
+            // records are its instances'); ~0 otherwise
+            uint32_t child;
+            uint32_t pad;
+            // 3x4, column-major (as optixGet*TransformMatrix()), relative
+            // to the instance group
             float objectToWorld[12];
             float worldToObject[12];
         };
+
+        // Instance groups may nest: levels of instances, plus the
+        // primitives' (OptiX allows more, Metal needs a limit)
+        enum : uint32_t { MaxAccelLevels = 8 };
 
         enum TraversableKind : uint32_t
         {
@@ -88,6 +97,16 @@ namespace fake
         };
 
         // Arguments of the bounds kernel
+        // A region of the host's malloc heap, as a Metal buffer: device
+        // code moves the pointers it loads from memory that point into a
+        // region to the region's GPU address
+        struct HeapRegion
+        {
+            uint64_t host;
+            uint64_t gpu;
+            uint64_t size;
+        };
+
         struct BoundsArgs
         {
             uint32_t programId;
@@ -110,6 +129,38 @@ namespace fake
             uint32_t numRayTypes;
             uint32_t launchDims[2];
             uint32_t pad;
+            // The heap, sorted by host address (see HeapRegion)
+            FAKE_OWL_GPU_PTR(HeapRegion) heap;
+            // GPU addresses of the heap regions: pointers in this range are
+            // translated already (size 0 if host addresses fall into it)
+            uint64_t heapGpuStart;
+            uint64_t heapGpuSize;
+            uint32_t numHeapRegions;
+            // Device printf: records after a header (PrintfLog), that the
+            // host prints after the launch; nullptr: no printing
+            uint32_t logCapacity;
+            FAKE_OWL_GPU_PTR(uint8_t) log;
         };
+
+        // The log starts with the number of bytes used, records follow:
+        // a PrintfRecord, the format (zero terminated, padded to 8), then
+        // the arguments, each a PrintfArg (strings: followed by their
+        // characters, zero terminated, padded to 8)
+        struct PrintfRecord
+        {
+            uint32_t size; // with format and arguments
+            uint32_t numArgs;
+        };
+
+        enum PrintfArgKind { PaInt = 1, PaFloat = 2, PaString = 3 };
+
+        struct PrintfArg
+        {
+            uint32_t kind;
+            uint32_t length; // strings: of the characters that follow
+            uint64_t bits;   // ints and floats
+        };
+
+        enum : uint32_t { PrintfLogHeader = 16, PrintfMaxString = 256 };
     } // metal
 } // fake

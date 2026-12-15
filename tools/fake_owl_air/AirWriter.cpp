@@ -386,6 +386,13 @@ namespace air
                     }
                 }
 
+                // printf's strings, in any address space
+                if (name == "fakeOwlPrintfString")
+                {
+                    unsigned s = spaceOf(ci.getArgOperand(0));
+                    name += s == SpaceThread ? "Thread" : s == SpaceConstant ? "Constant" : "";
+                }
+
                 std::vector<std::string> args, params;
                 if (isRuntime(name))
                 {
@@ -405,6 +412,74 @@ namespace air
                 for (size_t i = 0; i < args.size(); ++i)
                     s += (i ? ", " : "") + args[i];
                 line(s + ")");
+            }
+
+            // Atomics: 32 bit, on device memory (relaxed, device scope)
+            bool atomicOperand(const Instruction& inst, const Value* p, Type* t)
+            {
+                if (spaceOf(p) != SpaceDevice || !(t->isIntegerTy(32) || t->isFloatTy()))
+                {
+                    diag.error("atomics on 32 bit values in device memory only (" + inst.getFunction()->getName().str() + ")");
+                    return false;
+                }
+                return true;
+            }
+
+            void atomicRMW(const AtomicRMWInst& rmw, const std::string& v)
+            {
+                Type* t = rmw.getType();
+                if (!atomicOperand(rmw, rmw.getPointerOperand(), t))
+                    return;
+                std::string op;
+                switch (rmw.getOperation())
+                {
+                case AtomicRMWInst::Xchg: op = "xchg"; break;
+                case AtomicRMWInst::Add:  op = "add.s"; break;
+                case AtomicRMWInst::Sub:  op = "sub.s"; break;
+                case AtomicRMWInst::And:  op = "and.s"; break;
+                case AtomicRMWInst::Or:   op = "or.s"; break;
+                case AtomicRMWInst::Xor:  op = "xor.s"; break;
+                case AtomicRMWInst::Max:  op = "max.s"; break;
+                case AtomicRMWInst::Min:  op = "min.s"; break;
+                case AtomicRMWInst::UMax: op = "max.u"; break;
+                case AtomicRMWInst::UMin: op = "min.u"; break;
+                case AtomicRMWInst::FAdd: op = "add"; break;
+                case AtomicRMWInst::FSub: op = "sub"; break;
+                default: break;
+                }
+                bool fp = t->isFloatTy();
+                if (op.empty() || fp != (rmw.getOperation() == AtomicRMWInst::FAdd || rmw.getOperation() == AtomicRMWInst::FSub
+                                         || rmw.getOperation() == AtomicRMWInst::Xchg))
+                {
+                    diag.error(std::string("unsupported atomic operation ") + AtomicRMWInst::getOperationName(rmw.getOperation()).str()
+                               + " on " + type(t) + " (" + rmw.getFunction()->getName().str() + ")");
+                    return;
+                }
+                const Value* val = rmw.getValOperand();
+                std::string name = "air.atomic.global." + op + "." + typeSuffix(t);
+                unsigned ps;
+                std::string p = pointerTo(rmw.getPointerOperand(), t, ps);
+                std::string pt = ptrType(SpaceDevice, type(t));
+                declare(name, t, { pt, type(t), "i32", "i32", "i1" }, false);
+                line(v + " = call " + type(t) + " @" + quoted(name) + "(" + p + ", " + type(t) + " " + ref(val)
+                     + ", i32 0, i32 2, i1 true)");
+            }
+
+            // A strong compare and exchange (a runtime function; Metal has
+            // the weak one only)
+            void atomicCmpXchg(const AtomicCmpXchgInst& cas, const std::string& v)
+            {
+                Type* t = cas.getCompareOperand()->getType();
+                if (!atomicOperand(cas, cas.getPointerOperand(), t) || !t->isIntegerTy(32))
+                    return;
+                std::string name = "__fake_owl_atomic_cas_i32";
+                declare(name, t, { ptrType(SpaceDevice), "i32", "i32" }, false);
+                std::string old = temp(), eq = temp(), first = temp();
+                line(old + " = call i32 @" + name + "(" + ptrType(SpaceDevice) + " " + ref(cas.getPointerOperand())
+                     + ", i32 " + ref(cas.getCompareOperand()) + ", i32 " + ref(cas.getNewValOperand()) + ")");
+                line(eq + " = icmp eq i32 " + old + ", " + ref(cas.getCompareOperand()));
+                line(first + " = insertvalue { i32, i1 } undef, i32 " + old + ", 0");
+                line(v + " = insertvalue { i32, i1 } " + first + ", i1 " + eq + ", 1");
             }
 
             void instruction(const Instruction& inst)
@@ -564,6 +639,10 @@ namespace air
                         s += ", " + std::to_string(i);
                     line(s);
                 }
+                else if (auto* rmw = dyn_cast<AtomicRMWInst>(&inst))
+                    atomicRMW(*rmw, v);
+                else if (auto* cas = dyn_cast<AtomicCmpXchgInst>(&inst))
+                    atomicCmpXchg(*cas, v);
                 else if (auto* fr = dyn_cast<FreezeInst>(&inst))
                 {
                     if (fr->getType()->isPointerTy())

@@ -3,6 +3,19 @@
 
 set(OWL_IS_FAKE TRUE)
 
+# Backend fakeOwl was built with; the Metal backend compiles device code
+# with these (see fake_owl_compile_and_embed). Cached, as projects may
+# find owl in another directory than the one that embeds device code.
+set(FAKE_OWL_BACKEND "@FAKE_OWL_BACKEND@" CACHE INTERNAL "")
+if (FAKE_OWL_BACKEND STREQUAL "metal")
+  set(FAKE_OWL_AIR_EXECUTABLE "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_BINDIR@/fake_owl_air" CACHE INTERNAL "")
+  set(FAKE_OWL_METAL_RUNTIME "${CMAKE_CURRENT_LIST_DIR}/fakeOwlMetalRuntime.air" CACHE INTERNAL "")
+  set(FAKE_OWL_AIR_CLANG "@FAKE_OWL_AIR_CLANG@" CACHE INTERNAL "")
+  set(FAKE_OWL_INCLUDE_DIRS "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@"
+      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl"
+      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl/fakeOwl" CACHE INTERNAL "")
+endif()
+
 include(CMakeFindDependencyMacro)
 
 set(CMAKE_MODULE_PATH_TMP ${CMAKE_MODULE_PATH})

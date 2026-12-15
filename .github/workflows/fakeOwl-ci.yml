@@ -19,6 +19,13 @@ jobs:
         os: [ubuntu-24.04, macos-15, windows-2022]
         config: [Release, Debug]
         backend: [visionaray, embree]
+        include:
+          - os: macos-15
+            config: Release
+            backend: metal
+          - os: macos-15
+            config: Debug
+            backend: metal
 
     name: OS ${{ matrix.os }} - config ${{ matrix.config }} - backend ${{ matrix.backend }}
 
@@ -59,6 +66,14 @@ jobs:
       if: matrix.backend == 'embree' && matrix.os == 'macos-15'
       run: brew install embree
 
+    # Metal: fake_owl_air builds against LLVM (any version from 15 on), and
+    # device code compiles with that LLVM's clang
+    - name: Install LLVM (Metal)
+      if: matrix.backend == 'metal'
+      run: |
+        brew install llvm@18
+        echo "LLVM_DIR=$(brew --prefix llvm@18)/lib/cmake/llvm" >> "$GITHUB_ENV"
+
     - name: Install Embree and TBB (Windows)
       if: matrix.backend == 'embree' && matrix.os == 'windows-2022'
       run: |
@@ -84,9 +99,11 @@ jobs:
     - name: Build
       run: cmake --build "${{ github.workspace }}/build" --config ${{ matrix.config }} --parallel
 
-    # Image tests (path tracing samples, too slow in Debug)
+    # Image tests (path tracing samples, too slow in Debug). GitHub's macOS
+    # runners have no Metal device: the Metal backend is built (device code
+    # included), not run.
     - name: Test
-      if: matrix.config == 'Release'
+      if: matrix.config == 'Release' && matrix.backend != 'metal'
       run: ctest --test-dir "${{ github.workspace }}/build/tests" -C ${{ matrix.config }} --output-on-failure
 
     - name: Upload test images

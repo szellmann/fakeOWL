@@ -5,11 +5,16 @@
 #import <Metal/Metal.h>
 
 #include <malloc/malloc.h>
+#include <mach/mach.h>
 #include <unistd.h>
 
+#include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <map>
+#include <string>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -49,79 +54,141 @@ namespace fake
                 return q;
             }
 
-            struct ModuleData
-            {
-                id<MTLLibrary> library;
-                id<MTLComputePipelineState> pipeline;
-                id<MTLComputePipelineState> boundsPipeline;
-            };
-
-            // Makes host memory that pointers in SBT data and launch params
-            // point to visible to the GPU, while it is alive. Host memory
-            // comes from malloc (also cudaMalloc and OWL's buffers): page
-            // aligned allocations (the large ones) are used directly,
-            // others are copied in and (copyBack()) out.
-            class HostMemory
+            // The malloc heap, visible to the GPU: device memory is host
+            // memory (cudaMalloc, OWL buffers, and whatever else device
+            // code finds pointers to), and device code follows pointers to
+            // it wherever they are stored: fakeOwlTranslatePointer() moves
+            // them to the GPU address of their heap region. The regions are
+            // the malloc zones' (merged where they touch), as Metal buffers
+            // on their memory; each launch updates them. Buffers are kept
+            // while their regions are (the GPU maps a buffer when it is
+            // first used, which takes about 40 ms per GB).
+            class Heap
             {
             public:
-                // GPU address for a host pointer; values that are not
-                // pointers to the start of a malloc'd block stay as they are
-                uint64_t translate(uint64_t value)
+                static Heap& get()
                 {
-                    if (value == 0)
-                        return 0;
+                    static Heap heap;
+                    return heap;
+                }
 
-                    auto it = blocks.find(value);
-                    if (it != blocks.end())
-                        return it->second.buffer.gpuAddress;
-
-                    void* ptr = (void*)value;
-                    size_t size = malloc_size(ptr);
-                    if (size == 0)
-                        return value;
-
-                    size_t page = size_t(getpagesize());
-                    Block block;
-                    if (value % page == 0)
+                // Updates the regions; returns the table for device code
+                std::vector<HeapRegion> update()
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    enumerate();
+                    std::map<uint64_t, Region> next;
+                    std::vector<HeapRegion> table;
+                    for (size_t i = 0; i < numRanges; ++i)
                     {
-                        block.buffer = [device() newBufferWithBytesNoCopy:ptr
-                                                                   length:(size + page - 1) / page * page
+                        uint64_t start = ranges[i].address, size = ranges[i].size;
+                        auto it = regions.find(start);
+                        Region r;
+                        if (it != regions.end() && it->second.size == size)
+                            r = it->second;
+                        else
+                        {
+                            r.size = size;
+                            r.buffer = [device() newBufferWithBytesNoCopy:(void*)start
+                                                                   length:size
                                                                   options:MTLResourceStorageModeShared
                                                               deallocator:nil];
+                            if (r.buffer == nil)
+                                continue;
+                        }
+                        next[start] = r;
+                        table.push_back({ start, r.buffer.gpuAddress, size });
                     }
-                    if (block.buffer == nil)
-                    {
-                        block.buffer = [device() newBufferWithBytes:ptr
-                                                             length:size
-                                                            options:MTLResourceStorageModeShared];
-                        block.copyBack = true;
-                        block.size = size;
-                    }
-                    blocks[value] = block;
-                    return block.buffer.gpuAddress;
+                    regions.swap(next);
+                    return table;
                 }
 
                 void use(id<MTLComputeCommandEncoder> encoder)
                 {
-                    for (auto& [ptr, block] : blocks)
-                        [encoder useResource:block.buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-                }
-
-                void copyBack()
-                {
-                    for (auto& [ptr, block] : blocks)
-                        if (block.copyBack)
-                            std::memcpy((void*)ptr, block.buffer.contents, block.size);
+                    std::lock_guard<std::mutex> lock(mutex);
+                    for (auto& [start, r] : regions)
+                        [encoder useResource:r.buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
                 }
 
             private:
-                struct Block
+                struct Region
                 {
+                    uint64_t size = 0;
                     id<MTLBuffer> buffer = nil;
-                    bool copyBack = false;
-                    size_t size = 0;
                 };
-                std::map<uint64_t, Block> blocks;
+                std::map<uint64_t, Region> regions;
+                std::mutex mutex;
+
+                // Filled while the zones are locked: no allocations there
+                static constexpr size_t MaxRanges = 1 << 16;
+                static vm_range_t ranges[MaxRanges];
+                static size_t numRanges;
+
+                static void record(task_t, void*, unsigned, vm_range_t* r, unsigned n)
+                {
+                    for (unsigned i = 0; i < n && numRanges < MaxRanges; ++i)
+                        ranges[numRanges++] = r[i];
+                }
+
+                // The heap's regions, sorted, merged, in whole pages
+                static void enumerate()
+                {
+                    numRanges = 0;
+                    vm_address_t* zones = nullptr;
+                    unsigned numZones = 0;
+                    if (malloc_get_all_zones(mach_task_self(), nullptr, &zones, &numZones) != KERN_SUCCESS)
+                        return;
+                    for (unsigned z = 0; z < numZones; ++z)
+                    {
+                        malloc_zone_t* zone = (malloc_zone_t*)zones[z];
+                        if (zone == nullptr || zone->introspect == nullptr || zone->introspect->enumerator == nullptr)
+                            continue;
+                        zone->introspect->force_lock(zone);
+                        zone->introspect->enumerator(mach_task_self(), nullptr, MALLOC_PTR_REGION_RANGE_TYPE,
+                                                     zones[z], nullptr, record);
+                        zone->introspect->force_unlock(zone);
+                    }
+                    if (numRanges == MaxRanges)
+                        FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: too many heap regions, "
+                                                                   "some are not visible to the GPU";
+
+                    vm_size_t page = vm_page_size;
+                    for (size_t i = 0; i < numRanges; ++i)
+                    {
+                        vm_address_t end = (ranges[i].address + ranges[i].size + page - 1) / page * page;
+                        ranges[i].address = ranges[i].address / page * page;
+                        ranges[i].size = end - ranges[i].address;
+                    }
+                    std::sort(ranges, ranges + numRanges,
+                              [](const vm_range_t& a, const vm_range_t& b) { return a.address < b.address; });
+                    size_t n = 0;
+                    for (size_t i = 0; i < numRanges; ++i)
+                    {
+                        if (n > 0 && ranges[n - 1].address + ranges[n - 1].size >= ranges[i].address)
+                        {
+                            vm_address_t end = std::max(ranges[n - 1].address + ranges[n - 1].size,
+                                                        ranges[i].address + ranges[i].size);
+                            ranges[n - 1].size = end - ranges[n - 1].address;
+                        }
+                        else
+                            ranges[n++] = ranges[i];
+                    }
+                    numRanges = n;
+                }
+            };
+
+            vm_range_t Heap::ranges[Heap::MaxRanges];
+            size_t Heap::numRanges = 0;
+
+            struct ModuleData
+            {
+                std::string path;
+                id<MTLLibrary> library;
+                id<MTLComputePipelineState> pipeline;
+                id<MTLComputePipelineState> boundsPipeline;
+                // For launches that trace nested instance groups; made
+                // when first needed
+                id<MTLComputePipelineState> nestedPipeline;
             };
 
             // Collects data for the GPU in one buffer; GPU addresses of
@@ -138,9 +205,10 @@ namespace fake
                     return offset;
                 }
 
-                // A program's or geometry's variables, with pointers made
-                // visible to the GPU
-                size_t add(const VarDecl* vars, HostMemory& memory)
+                // A program's or geometry's variables: pointers to the heap
+                // become GPU pointers (device code would translate them,
+                // too, but these are used most)
+                size_t add(const VarDecl* vars)
                 {
                     size_t offset = add(vars->dataPtr, vars->sizeOfVarStruct);
                     for (const OWLVarDecl& var : vars->inputVars)
@@ -149,10 +217,24 @@ namespace fake
                             continue;
                         uint64_t value;
                         std::memcpy(&value, bytes.data() + offset + var.offset, sizeof(value));
-                        value = memory.translate(value);
+                        value = translate(value);
                         std::memcpy(bytes.data() + offset + var.offset, &value, sizeof(value));
                     }
                     return offset;
+                }
+
+                // The heap regions (sorted) that add() translates pointers
+                // with
+                std::vector<HeapRegion> heap;
+
+                uint64_t translate(uint64_t value) const
+                {
+                    auto it = std::upper_bound(heap.begin(), heap.end(), value,
+                                               [](uint64_t v, const HeapRegion& r) { return v < r.host; });
+                    if (it == heap.begin())
+                        return value;
+                    --it;
+                    return value - it->host < it->size ? it->gpu + (value - it->host) : value;
                 }
 
                 template <typename T>
@@ -181,6 +263,145 @@ namespace fake
                 std::vector<uint8_t> bytes;
                 std::vector<std::pair<size_t, size_t>> pointers;
             };
+
+            // The heap table, for a launch's or bounds dispatch's MetalLaunch
+            // (data.heap must come from Heap::update())
+            void addHeap(GpuData& data, size_t launchOffset)
+            {
+                const std::vector<HeapRegion>& table = data.heap;
+                MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
+                launch.numHeapRegions = uint32_t(table.size());
+                uint64_t gpuStart = ~uint64_t(0), gpuEnd = 0;
+                for (const HeapRegion& r : table)
+                {
+                    gpuStart = std::min(gpuStart, r.gpu);
+                    gpuEnd = std::max(gpuEnd, r.gpu + r.size);
+                }
+                bool overlap = false;
+                for (const HeapRegion& r : table)
+                    overlap |= r.host < gpuEnd && r.host + r.size > gpuStart;
+                launch.heapGpuStart = gpuStart;
+                launch.heapGpuSize = table.empty() || overlap ? 0 : gpuEnd - gpuStart;
+                if (!table.empty())
+                    data.pointer(launchOffset + offsetof(MetalLaunch, heap),
+                                 data.add(table.data(), table.size() * sizeof(HeapRegion)));
+            }
+
+            // Device printf: the log launches write to (see PrintfRecord)
+            id<MTLBuffer> printfLog()
+            {
+                static id<MTLBuffer> log = [device() newBufferWithLength:size_t(4) << 20
+                                                                 options:MTLResourceStorageModeShared];
+                return log;
+            }
+
+            // printf's conversions with the recorded arguments; ints are 64
+            // bit, floats 32 bit, strings copies
+            void printRecord(const uint8_t* record, const uint8_t* end)
+            {
+                const PrintfRecord* r = (const PrintfRecord*)record;
+                const char* format = (const char*)(record + sizeof(PrintfRecord));
+                size_t length = strnlen(format, size_t(end - (const uint8_t*)format));
+                const uint8_t* a = (const uint8_t*)format + ((length + 1 + 7) & ~size_t(7));
+                uint32_t argsLeft = r->numArgs;
+                auto next = [&](PrintfArg& arg, const char*& str)
+                {
+                    arg = {};
+                    str = "";
+                    if (argsLeft == 0 || a + sizeof(PrintfArg) > end)
+                        return false;
+                    std::memcpy(&arg, a, sizeof(arg));
+                    a += sizeof(PrintfArg);
+                    if (arg.kind == PaString)
+                    {
+                        str = (const char*)a;
+                        a += (arg.length + 1 + 7) & ~size_t(7);
+                    }
+                    --argsLeft;
+                    return true;
+                };
+
+                std::string out;
+                char buf[512];
+                for (size_t i = 0; i < length; ++i)
+                {
+                    if (format[i] != '%')
+                    {
+                        out += format[i];
+                        continue;
+                    }
+                    if (i + 1 < length && format[i + 1] == '%')
+                    {
+                        out += '%';
+                        ++i;
+                        continue;
+                    }
+                    // %[flags][width][.precision][length]conversion; '*'
+                    // takes its value from the arguments
+                    std::string spec = "%";
+                    bool wide = false;
+                    size_t j = i + 1;
+                    for (; j < length && std::strchr("-+ #0123456789.*", format[j]); ++j)
+                    {
+                        if (format[j] == '*')
+                        {
+                            PrintfArg arg; const char* str;
+                            next(arg, str);
+                            spec += std::to_string(int32_t(arg.bits));
+                        }
+                        else
+                            spec += format[j];
+                    }
+                    for (; j < length && std::strchr("hlLqjzt", format[j]); ++j)
+                        wide |= std::strchr("lLqjzt", format[j]) != nullptr;
+                    char conv = j < length ? format[j] : 0;
+                    i = j;
+                    PrintfArg arg;
+                    const char* str;
+                    next(arg, str);
+                    if (std::strchr("di", conv))
+                        snprintf(buf, sizeof(buf), (spec + "lld").c_str(), wide ? (long long)arg.bits : (long long)int32_t(arg.bits));
+                    else if (std::strchr("uoxX", conv))
+                        snprintf(buf, sizeof(buf), (spec + "ll" + conv).c_str(), wide ? (unsigned long long)arg.bits : (unsigned long long)uint32_t(arg.bits));
+                    else if (std::strchr("eEfFgGaA", conv))
+                    {
+                        float f;
+                        uint32_t bits = uint32_t(arg.bits);
+                        std::memcpy(&f, &bits, sizeof(f));
+                        snprintf(buf, sizeof(buf), (spec + conv).c_str(), double(f));
+                    }
+                    else if (conv == 'c')
+                        snprintf(buf, sizeof(buf), (spec + "c").c_str(), int(arg.bits));
+                    else if (conv == 's')
+                        snprintf(buf, sizeof(buf), (spec + "s").c_str(), str);
+                    else if (conv == 'p')
+                        snprintf(buf, sizeof(buf), (spec + "p").c_str(), (void*)uintptr_t(arg.bits));
+                    else
+                        snprintf(buf, sizeof(buf), "%s", (spec + conv).c_str());
+                    out += buf;
+                }
+                fputs(out.c_str(), stdout);
+            }
+
+            void printLog(id<MTLBuffer> log)
+            {
+                const uint8_t* data = (const uint8_t*)log.contents;
+                uint32_t used = *(const uint32_t*)data;
+                size_t capacity = log.length - PrintfLogHeader;
+                if (used > capacity)
+                    FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: device printf output is cut off";
+                const uint8_t* p = data + PrintfLogHeader;
+                const uint8_t* end = p + std::min<size_t>(used, capacity);
+                while (p + sizeof(PrintfRecord) <= end)
+                {
+                    uint32_t size = ((const PrintfRecord*)p)->size;
+                    if (size == 0 || p + size > end)
+                        break;
+                    printRecord(p, p + size);
+                    p += size;
+                }
+                fflush(stdout);
+            }
 
             uint32_t programId(const Program* program)
             {
@@ -340,11 +561,34 @@ namespace fake
             }
 
             // The accel of child i of an instance group if it can be
-            // instanced (only one level of instances is supported)
+            // instanced: a group of geometries (instanced: its primitive
+            // accel), or an instance group (its top accel)
             const Accel* child(size_t i) const
             {
                 const Accel* c = dynamic_cast<const Accel*>(children[i].get());
-                return c != nullptr && c->kind == TkGeoms && c->primitive != nil ? c : nullptr;
+                if (c == nullptr)
+                    return nullptr;
+                if (c->kind == TkGeoms)
+                    return c->primitive != nil ? c : nullptr;
+                return c->kind == TkInstances && c->top != nil ? c : nullptr;
+            }
+
+            id<MTLAccelerationStructure> instanceable() const
+            {
+                return kind == TkGeoms ? primitive : top;
+            }
+
+            // Levels of accels below and including top (2: one level of
+            // instances)
+            int levels() const
+            {
+                if (kind != TkInstances)
+                    return 2;
+                int n = 2;
+                for (size_t i = 0; i < children.size(); ++i)
+                    if (const Accel* c = child(i))
+                        n = std::max(n, c->kind == TkInstances ? c->levels() + 1 : 2);
+                return n;
             }
 
             TraversableKind kind = TkNone;
@@ -419,18 +663,21 @@ namespace fake
             // Bounding boxes come from the bounds programs, run on the GPU
             id<MTLAccelerationStructure> buildUserGeoms()
             {
-                HostMemory memory;
                 GpuData data;
+                data.heap = Heap::get().update();
                 std::vector<size_t> geomData;
                 for (Geom* g : geoms)
-                    geomData.push_back(data.add(g, memory));
+                    geomData.push_back(data.add(g));
+                // The heap, for the bounds programs' pointers
+                size_t launchOffset = data.add(nullptr, sizeof(MetalLaunch));
+                addHeap(data, launchOffset);
                 id<MTLBuffer> geomBuffer = data.upload();
 
                 NSMutableArray* descriptors = [NSMutableArray array];
                 id<MTLCommandBuffer> commands = [queue() commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
                 [encoder useResource:geomBuffer usage:MTLResourceUsageRead];
-                memory.use(encoder);
+                Heap::get().use(encoder);
                 for (size_t i = 0; i < geoms.size(); ++i)
                 {
                     UserGeom* geom = (UserGeom*)geoms[i];
@@ -449,6 +696,7 @@ namespace fake
                         [encoder setBuffer:geomBuffer offset:geomData[i] atIndex:0];
                         [encoder setBuffer:boxes offset:0 atIndex:1];
                         [encoder setBytes:&args length:sizeof(args) atIndex:2];
+                        [encoder setBuffer:geomBuffer offset:launchOffset atIndex:3];
                         [encoder dispatchThreads:MTLSizeMake(primCount, 1, 1)
                            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
                     }
@@ -481,7 +729,7 @@ namespace fake
                     if (c == nullptr)
                     {
                         FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: instance " << i
-                                << " skipped (nested instances are not supported)";
+                                << " skipped (its group has no accel)";
                         MTLAccelerationStructureInstanceDescriptor d = instance(nullptr, 0);
                         d.mask = 0;
                         instances.push_back(d);
@@ -491,13 +739,16 @@ namespace fake
                     if (it == accelIndex.end())
                     {
                         it = accelIndex.emplace(c, uint32_t(accelIndex.size())).first;
-                        [accels addObject:c->primitive];
-                        instanced.push_back(c->primitive);
+                        [accels addObject:c->instanceable()];
+                        instanced.push_back(c->instanceable());
                     }
                     instances.push_back(instance(transforms.empty() ? nullptr : transforms.data() + i * 12, it->second));
                 }
                 if (accels.count == 0)
                     return;
+                if (levels() > int(MaxAccelLevels))
+                    FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: instance groups nest deeper than "
+                                                            << MaxAccelLevels - 1 << " levels; deeper ones are not hit";
                 top = buildInstances(accels, instances);
             }
         };
@@ -710,6 +961,37 @@ namespace fake
             return storage;
         }
 
+        id<MTLComputePipelineState> makePipeline(id<MTLLibrary> library, NSString* name, bool nested,
+                                                 const std::string& path)
+        {
+            NSError* error = nil;
+            MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
+            [constants setConstantValue:&nested type:MTLDataTypeBool atIndex:0];
+            id<MTLFunction> function = [library newFunctionWithName:name constantValues:constants error:&error];
+            id<MTLComputePipelineState> pipeline = nil;
+            // Recursive programs (tracing from closest-hit) need a call
+            // stack: as deep as the GPU's stack space allows
+            for (NSUInteger depth = 32; function != nil && pipeline == nil && depth >= 1; depth /= 2)
+            {
+                MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+                desc.computeFunction = function;
+                desc.maxCallStackDepth = depth;
+                error = nil;
+                pipeline = [device() newComputePipelineStateWithDescriptor:desc
+                                                                   options:MTLPipelineOptionNone
+                                                                reflection:nil
+                                                                     error:&error];
+                if (pipeline != nil && depth < 32)
+                    FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: call stack depth limited to "
+                                                            << depth << " for " << path;
+            }
+            if (pipeline == nil)
+                FAKE_LOG(fake::logging::Level::Error) << "Could not create the " << name.UTF8String
+                        << " pipeline for " << path
+                        << (error != nil ? std::string(": ") + error.localizedDescription.UTF8String : "");
+            return pipeline;
+        }
+
         void* loadModule(const char* path)
         {
             @autoreleasepool
@@ -724,37 +1006,11 @@ namespace fake
                     return nullptr;
                 }
 
-                id<MTLComputePipelineState> pipelines[2] = { nil, nil };
-                NSString* names[2] = { @"fakeOwlLaunch", @"fakeOwlBounds" };
-                for (int i = 0; i < 2; ++i)
-                {
-                    id<MTLFunction> function = [library newFunctionWithName:names[i]];
-                    // Recursive programs (tracing from closest-hit) need a
-                    // call stack: as deep as the GPU's stack space allows
-                    for (NSUInteger depth = 32; function != nil && pipelines[i] == nil && depth >= 1; depth /= 2)
-                    {
-                        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
-                        desc.computeFunction = function;
-                        desc.maxCallStackDepth = depth;
-                        error = nil;
-                        pipelines[i] = [device() newComputePipelineStateWithDescriptor:desc
-                                                                               options:MTLPipelineOptionNone
-                                                                            reflection:nil
-                                                                                 error:&error];
-                        if (pipelines[i] != nil && depth < 32)
-                            FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: call stack depth limited to "
-                                                                    << depth << " for " << path;
-                    }
-                    if (pipelines[i] == nil)
-                    {
-                        FAKE_LOG(fake::logging::Level::Error) << "Could not create the " << names[i].UTF8String
-                                << " pipeline for " << path
-                                << (error != nil ? std::string(": ") + error.localizedDescription.UTF8String : "");
-                        return nullptr;
-                    }
-                }
-
-                return new ModuleData{ library, pipelines[0], pipelines[1] };
+                id<MTLComputePipelineState> launch = makePipeline(library, @"fakeOwlLaunch", false, path);
+                id<MTLComputePipelineState> bounds = makePipeline(library, @"fakeOwlBounds", false, path);
+                if (launch == nil || bounds == nil)
+                    return nullptr;
+                return new ModuleData{ path, library, launch, bounds, nil };
             }
         }
 
@@ -771,8 +1027,8 @@ namespace fake
                 if (md == nullptr)
                     return;
 
-                HostMemory memory;
                 GpuData data;
+                data.heap = Heap::get().update();
 
                 size_t launchOffset = data.add(nullptr, sizeof(MetalLaunch));
                 {
@@ -781,9 +1037,9 @@ namespace fake
                     launch.launchDims[0] = uint32_t(w);
                     launch.launchDims[1] = uint32_t(h);
                 }
-                data.pointer(launchOffset + offsetof(MetalLaunch, rayGen.sbtData), data.add(rayGen, memory));
+                data.pointer(launchOffset + offsetof(MetalLaunch, rayGen.sbtData), data.add(rayGen));
                 if (params != nullptr)
-                    data.pointer(launchOffset + offsetof(MetalLaunch, launchParams), data.add(params, memory));
+                    data.pointer(launchOffset + offsetof(MetalLaunch, launchParams), data.add(params));
 
                 // Miss programs, one per ray type
                 std::vector<Miss*> miss;
@@ -798,7 +1054,7 @@ namespace fake
                     if (miss[i] == nullptr || programId(miss[i]) == 0)
                         continue;
                     data.at<Record>(r).programId = programId(miss[i]);
-                    data.pointer(r + offsetof(Record, sbtData), data.add(miss[i], memory));
+                    data.pointer(r + offsetof(Record, sbtData), data.add(miss[i]));
                 }
 
                 // Hit records of a group of geometries, per geometry and ray
@@ -817,7 +1073,7 @@ namespace fake
                         const Geom* geom = a->geoms[g];
                         auto gd = geomData.find(geom);
                         if (gd == geomData.end())
-                            gd = geomData.emplace(geom, data.add(geom, memory)).first;
+                            gd = geomData.emplace(geom, data.add(geom)).first;
                         for (uint32_t rt = 0; rt < numRayTypes; ++rt)
                         {
                             size_t r = offset + (g * numRayTypes + rt) * sizeof(HitRecord);
@@ -844,6 +1100,7 @@ namespace fake
                 }
                 data.pointer(launchOffset + offsetof(MetalLaunch, traversables), traversablesOffset);
                 std::set<id<MTLAccelerationStructure>> accels;
+                bool nested = false;
                 for (size_t i = 0; i < numTraversables; ++i)
                 {
                     const Accel* a = (const Accel*)traversables[i].accessor;
@@ -858,23 +1115,29 @@ namespace fake
                         size_t r = instancesOffset + k * sizeof(Instance);
                         if (c == nullptr)
                             continue;
-                        accels.insert(c->primitive);
-                        size_t hit = hitRecordsOf(c);
+                        accels.insert(c->instanceable());
                         Instance& inst = data.at<Instance>(r);
-                        inst.numGeoms = uint32_t(c->geoms.size());
                         inst.instID = a->kind == TkGeoms ? ~0u : a->instIDs[k];
+                        inst.child = ~0u;
+                        if (c->kind == TkInstances)
+                            inst.child = uint32_t(c->traversableHandle.index);
+                        else
+                        {
+                            inst.numGeoms = uint32_t(c->geoms.size());
+                            data.pointer(r + offsetof(Instance, hit), hitRecordsOf(c));
+                        }
                         static const float I[12] = { 1.f, 0.f, 0.f,  0.f, 1.f, 0.f,  0.f, 0.f, 1.f,  0.f, 0.f, 0.f };
                         const float* m = a->kind == TkInstances && !a->transforms.empty()
                                 ? a->transforms.data() + k * 12 : I;
                         std::memcpy(inst.objectToWorld, m, sizeof(inst.objectToWorld));
                         invertAffine(m, inst.worldToObject);
-                        data.pointer(r + offsetof(Instance, hit), hit);
                     }
                     size_t t = traversablesOffset + i * sizeof(Traversable);
                     Traversable& trav = data.at<Traversable>(t);
                     trav.accel = a->top.gpuResourceID._impl;
                     trav.kind = a->kind;
                     trav.numInstances = uint32_t(numInstances);
+                    nested = nested || a->levels() > 2;
                     data.pointer(t + offsetof(Traversable, instances), instancesOffset);
                 }
 
@@ -889,6 +1152,14 @@ namespace fake
                     launch.textureHandleStride = uint32_t(sizeof(fake::Texture::Reference));
                 }
                 data.pointer(launchOffset + offsetof(MetalLaunch, textures), texturesOffset);
+
+                addHeap(data, launchOffset);
+
+                id<MTLBuffer> log = printfLog();
+                *(uint32_t*)log.contents = 0;
+                data.at<MetalLaunch>(launchOffset).log = log.gpuAddress;
+                data.at<MetalLaunch>(launchOffset).logCapacity = uint32_t(log.length);
+
                 std::vector<id<MTLTexture>> usedTextures;
                 for (size_t i = 0; i < numTextures; ++i)
                 {
@@ -909,19 +1180,28 @@ namespace fake
 
                 id<MTLCommandBuffer> commands = [queue() commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
-                [encoder setComputePipelineState:md->pipeline];
+                id<MTLComputePipelineState> pipeline = md->pipeline;
+                if (nested)
+                {
+                    if (md->nestedPipeline == nil)
+                        md->nestedPipeline = makePipeline(md->library, @"fakeOwlLaunch", true, md->path);
+                    if (md->nestedPipeline != nil)
+                        pipeline = md->nestedPipeline;
+                }
+                [encoder setComputePipelineState:pipeline];
                 [encoder setBuffer:buffer offset:launchOffset atIndex:0];
                 [encoder useResource:buffer usage:MTLResourceUsageRead];
                 for (id<MTLAccelerationStructure> a : accels)
                     [encoder useResource:a usage:MTLResourceUsageRead];
                 for (id<MTLTexture> t : usedTextures)
                     [encoder useResource:t usage:MTLResourceUsageRead];
-                memory.use(encoder);
+                Heap::get().use(encoder);
+                [encoder useResource:log usage:MTLResourceUsageRead | MTLResourceUsageWrite];
                 [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), NSUInteger(h), 1)
                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [encoder endEncoding];
-                waitFor(commands, "launch");
-                memory.copyBack();
+                if (waitFor(commands, "launch"))
+                    printLog(log);
             }
         }
     } // metal

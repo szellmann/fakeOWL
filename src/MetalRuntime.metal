@@ -33,7 +33,13 @@ namespace
         float tmax; // closest hit so far, or the hit (closest-hit, any-hit)
 
         // hit
-        device const Instance* instance; // object ray and transforms
+        // The instances of the hit, outermost first (object ray and
+        // transforms); the innermost one's is the instance ID
+        // The innermost instance of the hit (instance ID, index, object ray
+        // and transforms); with nested instance groups, the outer ones are
+        // in *nested
+        device const Instance* instance;
+        thread const struct NestedInstances* nested;
         uint primID;
         uint sbtGASIndex;
         uint instIndex;
@@ -41,11 +47,28 @@ namespace
         uint hitKind;
         uint attributes[8]; // triangles: barycentrics
 
+        // printf: where the next argument goes, and the end of the record
+        device uchar* printfCursor;
+        device uchar* printfEnd;
+
         // any-hit and intersection programs
         uint anyHit;
         bool ignored;
         bool terminated;
         bool reported;
+    };
+
+    // Pipelines for launches that trace nested instance groups are made
+    // with this set (their queries are slower: multi-level ones)
+    constant bool fakeOwlNestedInstancesValue [[function_constant(0)]];
+    constant bool fakeOwlNestedInstances = is_function_constant_defined(fakeOwlNestedInstancesValue)
+                                           && fakeOwlNestedInstancesValue;
+
+    // The instances around the innermost one, outermost first
+    struct NestedInstances
+    {
+        device const Instance* outer[MaxAccelLevels - 2];
+        uint numOuter;
     };
 
     // OptiX ray flags
@@ -120,13 +143,58 @@ extern "C" uint fakeOwlPayload(thread void* state, uint i) { return i == 0 ? *S-
 
 extern "C" float fakeOwlWorldRayOrigin(thread void* state, uint dim) { return S->worldRayOrigin[dim]; }
 extern "C" float fakeOwlWorldRayDirection(thread void* state, uint dim) { return S->worldRayDirection[dim]; }
+namespace
+{
+    // Nested instances: element i of the 3x4 (column-major) object to
+    // world (or world to object) transform through all levels
+    float nestedTransform(thread State* s, uint i, bool toWorld)
+    {
+        thread const NestedInstances* n = s->nested;
+        uint col = i / 3, row = i % 3;
+        float3 c = col == 3 ? float3(0.f) : float3(col == 0, col == 1, col == 2);
+        if (toWorld)
+        {
+            device const float* m = s->instance->objectToWorld;
+            c = col == 3 ? transformPoint(m, c) : transformVector(m, c);
+            for (uint k = n->numOuter; k > 0; --k)
+            {
+                m = n->outer[k - 1]->objectToWorld;
+                c = col == 3 ? transformPoint(m, c) : transformVector(m, c);
+            }
+        }
+        else
+        {
+            for (uint k = 0; k < n->numOuter; ++k)
+            {
+                device const float* m = n->outer[k]->worldToObject;
+                c = col == 3 ? transformPoint(m, c) : transformVector(m, c);
+            }
+            device const float* m = s->instance->worldToObject;
+            c = col == 3 ? transformPoint(m, c) : transformVector(m, c);
+        }
+        return c[row];
+    }
+
+    float3 nestedToObject(thread State* s, float3 v, bool point)
+    {
+        thread const NestedInstances* n = s->nested;
+        for (uint k = 0; k < n->numOuter; ++k)
+            v = point ? transformPoint(n->outer[k]->worldToObject, v) : transformVector(n->outer[k]->worldToObject, v);
+        return point ? transformPoint(s->instance->worldToObject, v) : transformVector(s->instance->worldToObject, v);
+    }
+}
+
 extern "C" float fakeOwlObjectRayOrigin(thread void* state, uint dim)
 {
+    if (S->nested)
+        return nestedToObject(S, S->worldRayOrigin, true)[dim];
     return S->instance ? transformPoint(S->instance->worldToObject, S->worldRayOrigin)[dim] : S->worldRayOrigin[dim];
 }
 
 extern "C" float fakeOwlObjectRayDirection(thread void* state, uint dim)
 {
+    if (S->nested)
+        return nestedToObject(S, S->worldRayDirection, false)[dim];
     return S->instance ? transformVector(S->instance->worldToObject, S->worldRayDirection)[dim] : S->worldRayDirection[dim];
 }
 extern "C" float fakeOwlRayTmin(thread void* state) { return S->tmin; }
@@ -142,11 +210,15 @@ extern "C" float fakeOwlTriangleBarycentric(thread void* state, uint i) { return
 
 extern "C" float fakeOwlObjectToWorld(thread void* state, uint i)
 {
+    if (S->nested)
+        return nestedTransform(S, i, true);
     return S->instance ? S->instance->objectToWorld[i] : (i == 0 || i == 4 || i == 8) ? 1.f : 0.f;
 }
 
 extern "C" float fakeOwlWorldToObject(thread void* state, uint i)
 {
+    if (S->nested)
+        return nestedTransform(S, i, false);
     return S->instance ? S->instance->worldToObject[i] : (i == 0 || i == 4 || i == 8) ? 1.f : 0.f;
 }
 extern "C" uint fakeOwlAttribute(thread void* state, uint i) { return i < 8 ? S->attributes[i] : 0; }
@@ -197,65 +269,83 @@ extern "C" uint fakeOwlReportIntersection(thread void* state, float hitT, uint h
 
 namespace
 {
-    // The hit record and instance of a hit; nullptr if there is none
-    device const HitRecord* hitRecord(constant MetalLaunch* launch, device const Traversable& t,
-                                      uint instIndex, uint geom, uint rayType,
-                                      thread device const Instance*& instance)
+    // The hit record of a hit, from its instances (ids, one per level,
+    // outermost first); sets the state's instances and instance index.
+    // nullptr if there is none.
+    device const HitRecord* hitRecord(constant MetalLaunch* launch, device const Traversable* t,
+                                      thread const uint* ids, uint levels, uint geom, uint rayType,
+                                      thread State& s, thread NestedInstances& nested)
     {
-        if (instIndex >= t.numInstances || rayType >= launch->numRayTypes)
+        if (rayType >= launch->numRayTypes || levels == 0)
             return nullptr;
-        instance = &t.instances[instIndex];
-        if (geom >= instance->numGeoms)
+        bool instanced = t->kind == TkInstances;
+        device const Instance* inst = nullptr;
+        for (uint d = 0; d < levels; ++d)
+        {
+            if (d > 0)
+            {
+                nested.outer[d - 1] = inst;
+                if (inst->child >= launch->numTraversables)
+                    return nullptr;
+                t = &launch->traversables[inst->child];
+            }
+            if (ids[d] >= t->numInstances)
+                return nullptr;
+            inst = &t->instances[ids[d]];
+        }
+        if (inst->child != ~0u || geom >= inst->numGeoms)
             return nullptr;
-        return &instance->hit[geom * launch->numRayTypes + rayType];
+        nested.numOuter = levels - 1;
+        s.instance = inst;
+        s.nested = levels > 1 ? &nested : nullptr;
+        s.instIndex = instanced ? ids[levels - 1] : 0;
+        return &inst->hit[geom * launch->numRayTypes + rayType];
     }
 }
 
-extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
-                             float ox, float oy, float oz, float dx, float dy, float dz,
-                             float tmin, float tmax, float time, uint visibilityMask,
-                             uint rayFlags, uint sbtOffset, uint sbtStride, uint missIndex,
-                             thread void* p0, thread void* p1)
+namespace
 {
-    constant MetalLaunch* launch = S->launch;
+    // Instance ids of a candidate or committed hit, outermost first
+    typedef intersection_query<instancing, triangle_data> SingleLevelQuery;
+    typedef intersection_query<instancing, max_levels<MaxAccelLevels>, triangle_data> MultiLevelQuery;
 
-    State sub;
-    sub.launch = launch;
-    sub.launchIndex[0] = S->launchIndex[0];
-    sub.launchIndex[1] = S->launchIndex[1];
-    sub.p0 = (thread uint*)p0;
-    sub.p1 = (thread uint*)p1;
-    sub.worldRayOrigin = float3(ox, oy, oz);
-    sub.worldRayDirection = float3(dx, dy, dz);
-    sub.tmin = tmin;
-    sub.tmax = tmax;
-    sub.instance = nullptr;
-    sub.primID = 0;
-    sub.sbtGASIndex = 0;
-    sub.instIndex = 0;
-    sub.primitiveType = 0;
-    sub.hitKind = 0;
-
-    if (traversable < launch->numTraversables && launch->traversables[traversable].kind != TkNone)
+    uint candidatePath(thread SingleLevelQuery& q, thread uint* ids)
     {
-        device const Traversable& t = launch->traversables[traversable];
-        uint rayType = sbtOffset;
-        bool acceptFirst = (rayFlags & RayFlagTerminateOnFirstHit) != 0;
+        ids[0] = q.get_candidate_instance_id();
+        return 1;
+    }
 
-        intersection_params params;
-        params.set_triangle_front_facing_winding(winding::counterclockwise);
-        params.accept_any_intersection(acceptFirst);
-        if (rayFlags & RayFlagCullBackFacingTriangles)
-            params.set_triangle_cull_mode(triangle_cull_mode::back);
-        else if (rayFlags & RayFlagCullFrontFacingTriangles)
-            params.set_triangle_cull_mode(triangle_cull_mode::front);
-        if (rayFlags & RayFlagDisableAnyHit)
-            params.force_opacity(forced_opacity::opaque);
-        else if (rayFlags & RayFlagEnforceAnyHit)
-            params.force_opacity(forced_opacity::non_opaque);
+    uint committedPath(thread SingleLevelQuery& q, thread uint* ids)
+    {
+        ids[0] = q.get_committed_instance_id();
+        return 1;
+    }
 
-        metal::raytracing::ray r(sub.worldRayOrigin, sub.worldRayDirection, tmin, tmax);
-        intersection_query<instancing, triangle_data> query(r, t.accel, visibilityMask & 0xFF, params);
+    uint candidatePath(thread MultiLevelQuery& q, thread uint* ids)
+    {
+        uint n = min(q.get_candidate_instance_count(), MaxAccelLevels - 1);
+        for (uint d = 0; d < n; ++d)
+            ids[d] = q.get_candidate_instance_id(d);
+        return n;
+    }
+
+    uint committedPath(thread MultiLevelQuery& q, thread uint* ids)
+    {
+        uint n = min(q.get_committed_instance_count(), MaxAccelLevels - 1);
+        for (uint d = 0; d < n; ++d)
+            ids[d] = q.get_committed_instance_id(d);
+        return n;
+    }
+
+    // Runs the query: any-hit and intersection programs on candidates,
+    // closest-hit on the committed hit. False if nothing was hit.
+    template <typename Query>
+    bool runQuery(metal::raytracing::ray r, device const Traversable& t, uint visibilityMask,
+                  intersection_params params, uint rayType, bool acceptFirst, float tmax, thread State& sub)
+    {
+        constant MetalLaunch* launch = sub.launch;
+        Query query(r, t.accel, visibilityMask & 0xFF, params);
+        NestedInstances nested;
 
         // Hit kind and attributes of the last hit an intersection program
         // reported (other hit data is the query's)
@@ -264,18 +354,15 @@ extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
 
         while (query.next())
         {
-            device const Instance* instance = nullptr;
-            uint instIndex = query.get_candidate_instance_id();
-            uint geom = query.get_candidate_geometry_id();
-            device const HitRecord* rec = hitRecord(launch, t, instIndex, geom, rayType, instance);
+            uint ids[MaxAccelLevels - 1];
+            uint levels = candidatePath(query, ids);
+            device const HitRecord* rec = hitRecord(launch, &t, ids, levels, query.get_candidate_geometry_id(), rayType, sub, nested);
             if (rec == nullptr)
                 continue;
 
             sub.sbtData = rec->sbtData;
-            sub.instance = instance;
-            sub.instIndex = t.kind == TkInstances ? instIndex : 0;
             sub.primID = query.get_candidate_primitive_id();
-            sub.sbtGASIndex = geom;
+            sub.sbtGASIndex = query.get_candidate_geometry_id();
             sub.tmax = query.get_committed_intersection_type() != intersection_type::none
                     ? query.get_committed_distance() : tmax;
             sub.anyHit = rec->anyHit;
@@ -324,18 +411,15 @@ extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
         intersection_type committed = query.get_committed_intersection_type();
         if (committed != intersection_type::none)
         {
-            device const Instance* instance = nullptr;
-            uint instIndex = query.get_committed_instance_id();
-            uint geom = query.get_committed_geometry_id();
-            device const HitRecord* rec = hitRecord(launch, t, instIndex, geom, rayType, instance);
+            uint ids[MaxAccelLevels - 1];
+            uint levels = committedPath(query, ids);
+            device const HitRecord* rec = hitRecord(launch, &t, ids, levels, query.get_committed_geometry_id(), rayType, sub, nested);
             if (rec == nullptr || rec->closestHit == 0)
-                return;
+                return true;
 
             sub.sbtData = rec->sbtData;
-            sub.instance = instance;
-            sub.instIndex = t.kind == TkInstances ? instIndex : 0;
             sub.primID = query.get_committed_primitive_id();
-            sub.sbtGASIndex = geom;
+            sub.sbtGASIndex = query.get_committed_geometry_id();
             sub.tmax = query.get_committed_distance();
             if (committed == intersection_type::triangle)
             {
@@ -353,16 +437,179 @@ extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
                     sub.attributes[i] = boxAttributes[i];
             }
             fakeOwlCallClosestHit(&sub, rec->closestHit);
-            return;
+            return true;
         }
+        return false;
+    }
+
+}
+
+extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
+                             float ox, float oy, float oz, float dx, float dy, float dz,
+                             float tmin, float tmax, float time, uint visibilityMask,
+                             uint rayFlags, uint sbtOffset, uint sbtStride, uint missIndex,
+                             thread void* p0, thread void* p1)
+{
+    constant MetalLaunch* launch = S->launch;
+
+    State sub;
+    sub.launch = launch;
+    sub.launchIndex[0] = S->launchIndex[0];
+    sub.launchIndex[1] = S->launchIndex[1];
+    sub.p0 = (thread uint*)p0;
+    sub.p1 = (thread uint*)p1;
+    sub.worldRayOrigin = float3(ox, oy, oz);
+    sub.worldRayDirection = float3(dx, dy, dz);
+    sub.tmin = tmin;
+    sub.tmax = tmax;
+    sub.instance = nullptr;
+    sub.nested = nullptr;
+    sub.primID = 0;
+    sub.sbtGASIndex = 0;
+    sub.instIndex = 0;
+    sub.primitiveType = 0;
+    sub.hitKind = 0;
+
+    if (traversable < launch->numTraversables && launch->traversables[traversable].kind != TkNone)
+    {
+        device const Traversable& t = launch->traversables[traversable];
+        uint rayType = sbtOffset;
+        bool acceptFirst = (rayFlags & RayFlagTerminateOnFirstHit) != 0;
+
+        intersection_params params;
+        params.set_triangle_front_facing_winding(winding::counterclockwise);
+        params.accept_any_intersection(acceptFirst);
+        if (rayFlags & RayFlagCullBackFacingTriangles)
+            params.set_triangle_cull_mode(triangle_cull_mode::back);
+        else if (rayFlags & RayFlagCullFrontFacingTriangles)
+            params.set_triangle_cull_mode(triangle_cull_mode::front);
+        if (rayFlags & RayFlagDisableAnyHit)
+            params.force_opacity(forced_opacity::opaque);
+        else if (rayFlags & RayFlagEnforceAnyHit)
+            params.force_opacity(forced_opacity::non_opaque);
+
+        // Point queries (tmin == tmax) find the boxes around the origin in
+        // OptiX; Metal's interval must not be empty
+        float queryTmax = tmax > tmin ? tmax : nextafter(tmin, INFINITY);
+        metal::raytracing::ray r(sub.worldRayOrigin, sub.worldRayDirection, tmin, queryTmax);
+        bool hit = fakeOwlNestedInstances
+                ? runQuery<MultiLevelQuery>(r, t, visibilityMask, params, rayType, acceptFirst, tmax, sub)
+                : runQuery<SingleLevelQuery>(r, t, visibilityMask, params, rayType, acceptFirst, tmax, sub);
+        if (hit)
+            return;
     }
 
     if (missIndex >= launch->numMiss || launch->miss[missIndex].programId == 0)
         return;
     sub.sbtData = launch->miss[missIndex].sbtData;
     sub.instance = nullptr;
+    sub.nested = nullptr;
     sub.tmax = tmax;
     fakeOwlCallMiss(&sub, launch->miss[missIndex].programId);
+}
+
+// For pointers device code loads from memory: host pointers into the
+// malloc heap (device memory: cudaMalloc, OWL buffers, ...) become GPU
+// pointers; others stay as they are
+extern "C" device void* fakeOwlTranslatePointer(thread void* state, device void* p)
+{
+    constant MetalLaunch* launch = S->launch;
+    ulong host = ulong(p);
+    if (host - launch->heapGpuStart < launch->heapGpuSize)
+        return p;
+    uint lo = 0, hi = launch->numHeapRegions;
+    while (lo < hi) // first region that starts after host
+    {
+        uint mid = (lo + hi) / 2;
+        if (launch->heap[mid].host <= host)
+            lo = mid + 1;
+        else
+            hi = mid;
+    }
+    if (lo == 0)
+        return p;
+    device const HeapRegion& r = launch->heap[lo - 1];
+    ulong offset = host - r.host;
+    return offset < r.size ? (device void*)(r.gpu + offset) : p;
+}
+
+// Device printf (see PrintfRecord; fake_owl_air turns each call into
+// these): fakeOwlPrintfBegin reserves room for the whole record
+extern "C" void fakeOwlPrintfBegin(thread void* state, constant char* format, uint numArgs, uint numStrings)
+{
+    S->printfCursor = nullptr;
+    constant MetalLaunch* launch = S->launch;
+    if (launch->log == 0)
+        return;
+    uint length = 0;
+    while (format[length] != 0)
+        ++length;
+    uint formatSize = (length + 1 + 7) & ~7u;
+    uint size = sizeof(PrintfRecord) + formatSize + numArgs * sizeof(PrintfArg) + numStrings * PrintfMaxString;
+    device uchar* log = (device uchar*)launch->log;
+    uint offset = atomic_fetch_add_explicit((device atomic_uint*)log, size, memory_order_relaxed);
+    if (offset + PrintfLogHeader + size > launch->logCapacity)
+        return;
+    device uchar* record = log + PrintfLogHeader + offset;
+    ((device PrintfRecord*)record)->size = size;
+    ((device PrintfRecord*)record)->numArgs = numArgs;
+    device uchar* f = record + sizeof(PrintfRecord);
+    for (uint i = 0; i < formatSize; ++i)
+        f[i] = i < length ? uchar(format[i]) : 0;
+    S->printfCursor = f + formatSize;
+    S->printfEnd = record + size;
+}
+
+namespace
+{
+    void printfArg(thread State* s, uint kind, ulong bits)
+    {
+        if (s->printfCursor == nullptr || s->printfCursor + sizeof(PrintfArg) > s->printfEnd)
+            return;
+        device PrintfArg* a = (device PrintfArg*)s->printfCursor;
+        a->kind = kind;
+        a->length = 0;
+        a->bits = bits;
+        s->printfCursor += sizeof(PrintfArg);
+    }
+
+    template <typename Chars>
+    void printfString(thread State* s, Chars str)
+    {
+        if (s->printfCursor == nullptr || s->printfCursor + sizeof(PrintfArg) > s->printfEnd)
+            return;
+        device PrintfArg* a = (device PrintfArg*)s->printfCursor;
+        device uchar* chars = s->printfCursor + sizeof(PrintfArg);
+        uint length = 0;
+        if (str != nullptr)
+            while (length < PrintfMaxString - 8 && str[length] != 0)
+            {
+                chars[length] = uchar(str[length]);
+                ++length;
+            }
+        chars[length] = 0;
+        a->kind = PaString;
+        a->length = length;
+        a->bits = 0;
+        s->printfCursor = chars + ((length + 1 + 7) & ~7u);
+    }
+}
+
+extern "C" void fakeOwlPrintfInt(thread void* state, ulong value) { printfArg(S, PaInt, value); }
+extern "C" void fakeOwlPrintfFloat(thread void* state, float value) { printfArg(S, PaFloat, as_type<uint>(value)); }
+extern "C" void fakeOwlPrintfString(thread void* state, device const char* str) { printfString(S, str); }
+extern "C" void fakeOwlPrintfStringConstant(thread void* state, constant char* str) { printfString(S, str); }
+extern "C" void fakeOwlPrintfStringThread(thread void* state, thread const char* str) { printfString(S, str); }
+
+// A strong compare and exchange, as CUDA's atomicCAS (and LLVM's cmpxchg)
+extern "C" int __fake_owl_atomic_cas_i32(device void* p, int compare, int value)
+{
+    device atomic_int* a = (device atomic_int*)p;
+    int expected = compare;
+    while (!atomic_compare_exchange_weak_explicit(a, &expected, value, memory_order_relaxed, memory_order_relaxed))
+        if (expected != compare)
+            return expected;
+    return compare;
 }
 
 kernel void fakeOwlLaunch(constant MetalLaunch& launch [[buffer(0)]],
@@ -379,6 +626,7 @@ kernel void fakeOwlLaunch(constant MetalLaunch& launch [[buffer(0)]],
     state.p0 = nullptr;
     state.p1 = nullptr;
     state.instance = nullptr;
+    state.nested = nullptr;
     fakeOwlCallRayGen(&state, launch.rayGen.programId);
 }
 
@@ -387,13 +635,16 @@ kernel void fakeOwlLaunch(constant MetalLaunch& launch [[buffer(0)]],
 kernel void fakeOwlBounds(device const uchar* geomData [[buffer(0)]],
                           device float* boxes [[buffer(1)]],
                           constant BoundsArgs& args [[buffer(2)]],
+                          constant MetalLaunch& launch [[buffer(3)]], // the heap only
                           uint primID [[thread_position_in_grid]])
 {
     if (primID >= args.primCount)
         return;
 
     State state;
+    state.launch = &launch;
     state.instance = nullptr;
+    state.nested = nullptr;
     float box[6] = { 0.f, 0.f, 0.f, 0.f, 0.f, 0.f };
     fakeOwlCallBounds(&state, args.programId, geomData, box, int(primID));
     for (uint i = 0; i < 6; ++i)

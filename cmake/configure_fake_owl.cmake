@@ -7,12 +7,33 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
     get_filename_component(source ${file} ABSOLUTE)
     set(base ${CMAKE_CURRENT_BINARY_DIR}/${targetName})
 
-    set(includes "$<TARGET_PROPERTY:owl,INTERFACE_INCLUDE_DIRECTORIES>")
+    # fakeOwl's own build, or an installed fakeOwl (owlConfig.cmake)
+    if (TARGET fake_owl_air)
+        set(airTool $<TARGET_FILE:fake_owl_air>)
+        set(airDepends fake_owl_air)
+    else()
+        set(airTool ${FAKE_OWL_AIR_EXECUTABLE})
+        set(airDepends ${FAKE_OWL_AIR_EXECUTABLE})
+    endif()
+    if (TARGET owl)
+        set(includes "$<TARGET_PROPERTY:owl,INTERFACE_INCLUDE_DIRECTORIES>")
+    else()
+        set(includes ${FAKE_OWL_INCLUDE_DIRS})
+    endif()
     get_directory_property(dirIncludes INCLUDE_DIRECTORIES)
     list(APPEND includes ${dirIncludes})
+    # Compile definitions as for the CPU backends' device code targets:
+    # the directory's and those the link libraries pass on
+    set(defines)
+    get_directory_property(dirDefines COMPILE_DEFINITIONS)
+    foreach(d ${dirDefines})
+        list(APPEND defines -D${d})
+    endforeach()
     foreach(lib ${linkLibraries})
         if (TARGET ${lib})
             list(APPEND includes "$<TARGET_PROPERTY:${lib},INTERFACE_INCLUDE_DIRECTORIES>")
+            set(libDefines "$<TARGET_PROPERTY:${lib},INTERFACE_COMPILE_DEFINITIONS>")
+            list(APPEND defines "$<$<BOOL:${libDefines}>:-D$<JOIN:${libDefines},$<SEMICOLON>-D>>")
         endif()
     endforeach()
 
@@ -24,20 +45,22 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
 
     add_custom_command(
         OUTPUT ${base}.metallib
-        COMMAND ${FAKE_OWL_AIR_CLANG} -std=c++17 -O2 -fno-exceptions -fno-rtti -isysroot ${sdk}
-                -D__CUDA_ARCH__=${fakeOwlCudaArch} -DFAKE_OWL_DEVICE_IR -include cuda_runtime.h
+        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++17 -O2 -fexceptions -fno-rtti -isysroot ${sdk}
+                -D__CUDA_ARCH__=${fakeOwlCudaArch} -DFAKE_OWL_DEVICE_IR ${defines} -include cuda_runtime.h
                 "-I$<JOIN:${includes},;-I>" -S -emit-llvm ${source} -o ${base}.ll
-        COMMAND fake_owl_air ${base}.ll -o ${base}.air.ll --optix
+        COMMAND ${airTool} ${base}.ll -o ${base}.air.ll --optix
         COMMAND xcrun -sdk macosx metal -c -Wno-override-module ${base}.air.ll -o ${base}.air
         COMMAND xcrun -sdk macosx metal ${FAKE_OWL_METAL_RUNTIME} ${base}.air -o ${base}.metallib
-        DEPENDS ${source} fake_owl_air ${FAKE_OWL_METAL_RUNTIME}
+        DEPENDS ${source} ${airDepends} ${FAKE_OWL_METAL_RUNTIME}
         IMPLICIT_DEPENDS CXX ${source}
         COMMENT "Compiling ${file} for Metal"
         COMMAND_EXPAND_LISTS
         VERBATIM
     )
     add_custom_target(${targetName} ALL DEPENDS ${base}.metallib)
-    add_dependencies(${targetName} fakeOwlMetalRuntime)
+    if (TARGET fakeOwlMetalRuntime)
+        add_dependencies(${targetName} fakeOwlMetalRuntime)
+    endif()
     set(${resultVar} ${base}.metallib PARENT_SCOPE)
 endfunction()
 
@@ -98,8 +121,17 @@ macro(fake_owl_compile_and_embed output_var file)
         set(embedded_file ${CMAKE_CURRENT_BINARY_DIR}/fakeOwl_${targetName}_embedded.c)
     endif()
 
+    # The embedded file names the device code; with one configuration,
+    # it is copied by a command that depends on the device code target,
+    # so that targets using it build the device code first
+    if (multiConfig)
+        set(generated_file ${embedded_file})
+    else()
+        set(generated_file ${embedded_file}.in)
+    endif()
+
     file(
-        GENERATE OUTPUT ${embedded_file}
+        GENERATE OUTPUT ${generated_file}
         CONTENT
 "#ifdef __cplusplus
 extern \"C\" {
@@ -111,6 +143,15 @@ const unsigned char ${output_var}[] = \"${embedded_lib}\";
 }
 #endif"
     )
+
+    if (NOT multiConfig)
+        add_custom_command(
+            OUTPUT ${embedded_file}
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different ${generated_file} ${embedded_file}
+            DEPENDS ${generated_file} ${targetName}
+            VERBATIM
+        )
+    endif()
 
     set(${output_var} ${embedded_file})
 

@@ -647,6 +647,8 @@ inline float4 make_float4(float x, float y, float z, float w)
     return f4;
 }
 
+#include "cuda_intrinsics.h"
+
 inline int atomicAdd(int* addr, int val)
 {
 #ifdef _MSC_VER
@@ -706,6 +708,58 @@ FAKE_CUDA_ATOMIC_MINMAX(unsigned int)
 FAKE_CUDA_ATOMIC_MINMAX(long long)
 FAKE_CUDA_ATOMIC_MINMAX(unsigned long long)
 #undef FAKE_CUDA_ATOMIC_MINMAX
+
+#define FAKE_CUDA_ATOMIC_INT(T)                                                            \
+    inline T atomicCAS(T* addr, T compare, T val)                                         \
+    { return fake::atomicUpdate(addr, val, [compare](T a, T b) { return a == compare ? b : a; }); } \
+    inline T atomicExch(T* addr, T val)                                                   \
+    { return fake::atomicUpdate(addr, val, [](T, T b) { return b; }); }                   \
+    inline T atomicSub(T* addr, T val)                                                    \
+    { return fake::atomicUpdate(addr, val, [](T a, T b) { return static_cast<T>(a - b); }); } \
+    inline T atomicAnd(T* addr, T val)                                                    \
+    { return fake::atomicUpdate(addr, val, [](T a, T b) { return static_cast<T>(a & b); }); } \
+    inline T atomicOr(T* addr, T val)                                                     \
+    { return fake::atomicUpdate(addr, val, [](T a, T b) { return static_cast<T>(a | b); }); } \
+    inline T atomicXor(T* addr, T val)                                                    \
+    { return fake::atomicUpdate(addr, val, [](T a, T b) { return static_cast<T>(a ^ b); }); }
+FAKE_CUDA_ATOMIC_INT(int)
+FAKE_CUDA_ATOMIC_INT(unsigned int)
+FAKE_CUDA_ATOMIC_INT(unsigned long long)
+#undef FAKE_CUDA_ATOMIC_INT
+
+inline unsigned int atomicAdd(unsigned int* addr, unsigned int val)
+{
+    return fake::atomicUpdate(addr, val, [](unsigned int a, unsigned int b) { return a + b; });
+}
+
+inline unsigned long long atomicAdd(unsigned long long* addr, unsigned long long val)
+{
+    return fake::atomicUpdate(addr, val, [](unsigned long long a, unsigned long long b) { return a + b; });
+}
+
+// Float atomics: on the bits (atomicUpdate converts values)
+inline float atomicExch(float* addr, float val)
+{
+    unsigned int old = atomicExch((unsigned int*)addr, __float_as_uint(val));
+    return __uint_as_float(old);
+}
+
+inline float atomicAdd(float* addr, float val)
+{
+#if defined(FAKE_OWL_DEVICE_IR)
+    return __atomic_fetch_add(addr, val, __ATOMIC_RELAXED);
+#else
+    unsigned int* bits = (unsigned int*)addr;
+    unsigned int old = *(volatile unsigned int*)bits;
+    for (;;)
+    {
+        unsigned int prev = atomicCAS(bits, old, __float_as_uint(__uint_as_float(old) + val));
+        if (prev == old)
+            return __uint_as_float(old);
+        old = prev;
+    }
+#endif
+}
 
 // ------------------------------------------------------------------
 // Kernel launches: fakeOwl's CMake code rewrites kernel<<<config>>>(args)
