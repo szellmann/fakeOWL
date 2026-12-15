@@ -5,6 +5,7 @@
 #include <set>
 
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/Config/llvm-config.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/CFG.h>
@@ -379,7 +380,11 @@ namespace air
                                     types.push_back(f32);
                                     break;
                                 }
+#if LLVM_VERSION_MAJOR >= 20
+                        replacement = Intrinsic::getOrInsertDeclaration(&module, callee->getIntrinsicID(), types);
+#else
                         replacement = Intrinsic::getDeclaration(&module, callee->getIntrinsicID(), types);
+#endif
                     }
                     else if (ok && callee->isDeclaration())
                     {

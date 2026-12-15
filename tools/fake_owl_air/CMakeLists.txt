@@ -11,7 +11,21 @@
 cmake_minimum_required(VERSION 3.20)
 project(fake_owl_air LANGUAGES C CXX)
 
-find_package(LLVM REQUIRED CONFIG)
+# Homebrew's LLVM is keg-only (not linked into the Homebrew prefix)
+set(llvmHints)
+if (APPLE AND NOT LLVM_DIR)
+  find_program(FAKE_OWL_BREW brew)
+  mark_as_advanced(FAKE_OWL_BREW)
+  if (FAKE_OWL_BREW)
+    execute_process(COMMAND ${FAKE_OWL_BREW} --prefix llvm
+                    OUTPUT_VARIABLE brewLlvm OUTPUT_STRIP_TRAILING_WHITESPACE
+                    RESULT_VARIABLE brewResult ERROR_QUIET)
+    if (brewResult EQUAL 0 AND IS_DIRECTORY "${brewLlvm}/lib/cmake/llvm")
+      list(APPEND llvmHints "${brewLlvm}/lib/cmake/llvm")
+    endif()
+  endif()
+endif()
+find_package(LLVM REQUIRED CONFIG HINTS ${llvmHints})
 if (LLVM_VERSION_MAJOR VERSION_LESS 15)
   message(FATAL_ERROR "fake_owl_air needs LLVM 15 or newer (found ${LLVM_PACKAGE_VERSION})")
 endif()
