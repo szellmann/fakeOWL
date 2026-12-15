@@ -12,7 +12,7 @@ I'm currently only supporting a subset of OWL and adding features only as needed
 
 At least the following changes are required to port an existing code base:
 
-Replace `owlXXXBufferCreate()` with `owlBufferCreateEXT()` from [owl_ext.h](/include/owl/owl_ext.h) (uses malloc/free instead of cudaMalloc et al.).
+Buffers are host memory: `owlDeviceBufferCreate()`, `owlHostPinnedBufferCreate()`, `owlManagedMemoryBufferCreate()` and `owlBufferCreateEXT()` from [owl_ext.h](/include/owl/owl_ext.h) all use malloc/free, and so do the stand-ins for `cudaMalloc()` et al.
 
 The device code _should_ mostly just work. See the comments on CUDA below, and it _might_ be necessary to shuffle some headers around in case that declarations are slightly different than in _real_ OptiX.
 In your "device code":

@@ -12,6 +12,8 @@
 #endif
 #include <stddef.h>
 #include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
 
 #if !defined(__CUDACC__) && !defined(CUDARTAPI)
 
@@ -158,6 +160,80 @@ static cudaError_t cudaDeviceSynchronize(void)
 {
     // TODO
     return cudaSuccess;
+}
+
+// Memory: "device", host-pinned and managed memory are all host memory
+
+enum { cudaMemAttachGlobal = 0x01, cudaMemAttachHost = 0x02 };
+
+__host__
+static cudaError_t cudaMalloc(void** devPtr, size_t size)
+{
+    *devPtr = malloc(size);
+    fake::lastCudaError = (*devPtr || size == 0) ? cudaSuccess : cudaErrorMemoryAllocation;
+    return fake::lastCudaError;
+}
+
+__host__
+static cudaError_t cudaMallocHost(void** ptr, size_t size)
+{
+    return cudaMalloc(ptr, size);
+}
+
+__host__
+static cudaError_t cudaMallocManaged(void** devPtr, size_t size, unsigned flags = cudaMemAttachGlobal)
+{
+    (void)flags;
+    return cudaMalloc(devPtr, size);
+}
+
+__host__
+static cudaError_t cudaFree(void* devPtr)
+{
+    free(devPtr);
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaFreeHost(void* ptr)
+{
+    return cudaFree(ptr);
+}
+
+__host__
+static cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind)
+{
+    (void)kind;
+    memcpy(dst, src, count);
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaMemset(void* devPtr, int value, size_t count)
+{
+    memset(devPtr, value, count);
+    return cudaSuccess;
+}
+
+template <typename T>
+__host__
+static cudaError_t cudaMalloc(T** devPtr, size_t size)
+{
+    return cudaMalloc((void**)devPtr, size);
+}
+
+template <typename T>
+__host__
+static cudaError_t cudaMallocHost(T** ptr, size_t size)
+{
+    return cudaMallocHost((void**)ptr, size);
+}
+
+template <typename T>
+__host__
+static cudaError_t cudaMallocManaged(T** devPtr, size_t size, unsigned flags = cudaMemAttachGlobal)
+{
+    return cudaMallocManaged((void**)devPtr, size, flags);
 }
 
 typedef struct {

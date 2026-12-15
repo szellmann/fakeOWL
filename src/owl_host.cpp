@@ -197,6 +197,44 @@ owlBufferSizeInBytes(OWLBuffer buffer)
     return buf->getSizeInBytes();
 }
 
+OWL_API OWLBuffer
+owlDeviceBufferCreate(OWLContext  context,
+                      OWLDataType type,
+                      size_t      count,
+                      const void *init)
+{
+    Context* ctx = (Context*)context;
+    return (OWLBuffer)ctx->createBuffer(Buffer::BtHostBuffer, type, count, init);
+}
+
+OWL_API OWLBuffer
+owlHostPinnedBufferCreate(OWLContext  context,
+                          OWLDataType type,
+                          size_t      count)
+{
+    Context* ctx = (Context*)context;
+    return (OWLBuffer)ctx->createBuffer(Buffer::BtHostBuffer, type, count, nullptr);
+}
+
+OWL_API OWLBuffer
+owlManagedMemoryBufferCreate(OWLContext  context,
+                             OWLDataType type,
+                             size_t      count,
+                             const void *init)
+{
+    Context* ctx = (Context*)context;
+    return (OWLBuffer)ctx->createBuffer(Buffer::BtHostBuffer, type, count, init);
+}
+
+OWL_API void
+owlBufferRelease(OWLBuffer buffer)
+{
+    if (!buffer) return;
+    Buffer* buf = (Buffer*)buffer;
+    Context* ctx = buf->getContext();
+    ctx->releaseResource(buf);
+}
+
 OWL_API void
 owlBufferDestroy(OWLBuffer buffer)
 {
@@ -330,6 +368,15 @@ owlParamsCreate(OWLContext        context,
     Context* ctx = (Context*)context;
     return (OWLParams)ctx->createParams(sizeOfVarStruct,
                                         vars, numVars);
+}
+
+OWL_API void
+owlParamsRelease(OWLParams params)
+{
+    if (!params) return;
+    Params* p = (Params*)params;
+    Context* ctx = p->getContext();
+    ctx->releaseResource(p);
 }
 
 OWL_API OWLGeom
@@ -573,6 +620,38 @@ owlRayGenSetBuffer(OWLRayGen     obj,
     if (!obj) return;
     RayGen* rayGen = (RayGen*)obj;
     rayGen->set(name, (Buffer*)val);
+}
+
+OWL_API void
+owlRayGenSetTexture(OWLRayGen   obj,
+                    const char *name,
+                    OWLTexture  val)
+{
+    if (!obj) return;
+    RayGen* rayGen = (RayGen*)obj;
+    rayGen->set(name, (Texture*)val);
+}
+
+OWL_API void
+owlRayGenSetPointer(OWLRayGen   obj,
+                    const char *name,
+                    const void *val)
+{
+    if (!obj) return;
+    RayGen* rayGen = (RayGen*)obj;
+    rayGen->set(name, val);
+}
+
+OWL_API void
+owlRayGenSetRaw(OWLRayGen   obj,
+                const char *name,
+                const void *val,
+                int         deviceID)
+{
+    (void)deviceID;
+    if (!obj) return;
+    RayGen* rayGen = (RayGen*)obj;
+    rayGen->set(name, val);
 }
 
 OWL_API void
