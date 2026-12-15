@@ -114,9 +114,17 @@ elseif (FAKE_OWL_BACKEND STREQUAL "metal")
     # The GPU runtime, linked with every module's programs (see
     # fake_owl_compile_and_embed)
     set(FAKE_OWL_METAL_RUNTIME ${CMAKE_BINARY_DIR}/fakeOwlMetalRuntime.air CACHE INTERNAL "")
+    # Deployment target of every metal compile and link step: the runtime,
+    # the device code and the link that joins them must all build the same
+    # AIR version. It must match the target triple and !air.version (2.6,
+    # macOS 14) that tools/fake_owl_air writes: metal -c otherwise retargets
+    # the device code to the SDK's default, whose AIR version (2.7 with the
+    # macOS 15 SDK) disagrees with the IR's !air.version, and air-lld fails
+    # with "Cannot link symbol" on every call into the runtime
+    set(FAKE_OWL_METAL_TARGET -mmacosx-version-min=14.0 CACHE INTERNAL "")
     add_custom_command(
         OUTPUT ${FAKE_OWL_METAL_RUNTIME}
-        COMMAND xcrun -sdk macosx metal -c ${CMAKE_CURRENT_SOURCE_DIR}/MetalRuntime.metal
+        COMMAND xcrun -sdk macosx metal -c ${FAKE_OWL_METAL_TARGET} ${CMAKE_CURRENT_SOURCE_DIR}/MetalRuntime.metal
                 -o ${FAKE_OWL_METAL_RUNTIME}
         DEPENDS MetalRuntime.metal MetalShared.h
         VERBATIM

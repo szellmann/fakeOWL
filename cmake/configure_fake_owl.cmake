@@ -49,8 +49,8 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
                 -D__CUDA_ARCH__=${fakeOwlCudaArch} -DFAKE_OWL_DEVICE_IR ${defines} -include cuda_runtime.h
                 "-I$<JOIN:${includes},;-I>" -S -emit-llvm ${source} -o ${base}.ll
         COMMAND ${airTool} ${base}.ll -o ${base}.air.ll --optix
-        COMMAND xcrun -sdk macosx metal -c -Wno-override-module ${base}.air.ll -o ${base}.air
-        COMMAND xcrun -sdk macosx metal ${FAKE_OWL_METAL_RUNTIME} ${base}.air -o ${base}.metallib
+        COMMAND xcrun -sdk macosx metal -c ${FAKE_OWL_METAL_TARGET} -Wno-override-module ${base}.air.ll -o ${base}.air
+        COMMAND xcrun -sdk macosx metal ${FAKE_OWL_METAL_TARGET} ${FAKE_OWL_METAL_RUNTIME} ${base}.air -o ${base}.metallib
         DEPENDS ${source} ${airDepends} ${FAKE_OWL_METAL_RUNTIME}
         IMPLICIT_DEPENDS CXX ${source}
         COMMENT "Compiling ${file} for Metal"
