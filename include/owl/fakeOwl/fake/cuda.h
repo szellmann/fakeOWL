@@ -96,6 +96,15 @@ enum cudaTextureReadMode {
     cudaReadModeNormaizedFloat = 1,
 };
 
+#ifdef FAKE_OWL_DEVICE_IR
+// device code compiled to IR for a GPU backend: from its runtime
+extern "C" uint64_t fakeOwlClock();
+
+inline uint64_t clock64()
+{
+    return fakeOwlClock();
+}
+#else
 inline uint64_t clock64()
 {
 #if defined(__aarch64__)
@@ -112,6 +121,7 @@ inline uint64_t clock64()
 #endif
 #endif
 }
+#endif // FAKE_OWL_DEVICE_IR
 
 inline float __saturatef(const float &f)
 {
@@ -921,12 +931,51 @@ namespace fake
         static cudaChannelFormatDesc get() { return {32,32,32,32,cudaChannelFormatKindFloat}; }
     };
 
+#ifdef FAKE_OWL_DEVICE_IR
+} // fake
+
+// device code compiled to IR for a GPU backend: from its runtime (result:
+// 4 floats)
+extern "C" void fakeOwlSampleTexture(fake::TextureHandle obj, unsigned dims,
+                                     float tcx, float tcy, float tcz, float* result);
+
+namespace fake
+{
+    inline void sampleTexture1D(float4& result, TextureHandle obj, float tcx)
+    {
+        float r[4];
+        fakeOwlSampleTexture(obj, 1, tcx, 0.f, 0.f, r);
+        result = { r[0], r[1], r[2], r[3] };
+    }
+
+    inline void sampleTexture2D(float4& result, TextureHandle obj, float tcx, float tcy)
+    {
+        float r[4];
+        fakeOwlSampleTexture(obj, 2, tcx, tcy, 0.f, r);
+        result = { r[0], r[1], r[2], r[3] };
+    }
+
+    inline void sampleTexture3D(float& result, TextureHandle obj, float tcx, float tcy, float tcz)
+    {
+        float r[4];
+        fakeOwlSampleTexture(obj, 3, tcx, tcy, tcz, r);
+        result = r[0];
+    }
+
+    inline void sampleTexture3D(float4& result, TextureHandle obj, float tcx, float tcy, float tcz)
+    {
+        float r[4];
+        fakeOwlSampleTexture(obj, 3, tcx, tcy, tcz, r);
+        result = { r[0], r[1], r[2], r[3] };
+    }
+#else
     void sampleTexture1D(float4& result, TextureHandle obj, float tcx);
 
     void sampleTexture2D(float4& result, TextureHandle obj, float tcx, float tcy);
 
     void sampleTexture3D(float& result, TextureHandle obj, float tcx, float tcy, float tcz);
     void sampleTexture3D(float4& result, TextureHandle obj, float tcx, float tcy, float tcz);
+#endif
 } // fake
 
 template <typename T>

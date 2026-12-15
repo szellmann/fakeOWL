@@ -67,4 +67,14 @@ namespace fake
         // Reinterpret pointer as handle
         return (TextureHandle)&textures[i];
     }
+
+    Texture::Reference* getTextureList()
+    {
+        return &textures[0];
+    }
+
+    std::size_t getNumTextures()
+    {
+        return numTextures;
+    }
 } // fake

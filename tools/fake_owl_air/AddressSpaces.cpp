@@ -163,7 +163,7 @@ namespace air
                         inf.spaces[&inst] = SpaceDevice;
 
         for (GlobalVariable& g : module.globals())
-            if (!g.isConstant() && !g.use_empty())
+            if (!g.isConstant() && (g.removeDeadConstantUsers(), !g.use_empty()))
                 diag.error("global variable '" + g.getName().str() + "' is not constant "
                            "(Metal has no mutable program-scope variables)");
         return inf.spaces;

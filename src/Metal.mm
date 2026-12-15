@@ -14,9 +14,12 @@
 #include <vector>
 
 #include "Accel.h"
+#include "AnyHit.h"
+#include "Bounds.h"
 #include "ClosestHit.h"
 #include "Context.h"
 #include "Geom.h"
+#include "Intersect.h"
 #include "Logging.h"
 #include "Metal.h"
 #include "MetalShared.h"
@@ -24,6 +27,7 @@
 #include "Module.h"
 #include "Params.h"
 #include "RayGen.h"
+#include "Texture.h"
 #include "TextureBackend.h"
 #include "Trace.h"
 
@@ -49,13 +53,14 @@ namespace fake
             {
                 id<MTLLibrary> library;
                 id<MTLComputePipelineState> pipeline;
+                id<MTLComputePipelineState> boundsPipeline;
             };
 
             // Makes host memory that pointers in SBT data and launch params
-            // point to visible to the GPU, for the duration of one launch.
-            // Host memory comes from malloc (also cudaMalloc and OWL's
-            // buffers): page aligned allocations (the large ones) are used
-            // directly, others are copied in and out.
+            // point to visible to the GPU, while it is alive. Host memory
+            // comes from malloc (also cudaMalloc and OWL's buffers): page
+            // aligned allocations (the large ones) are used directly,
+            // others are copied in and (copyBack()) out.
             class HostMemory
             {
             public:
@@ -119,9 +124,9 @@ namespace fake
                 std::map<uint64_t, Block> blocks;
             };
 
-            // Collects a launch's data (MetalLaunch, records, SBT data and
-            // launch params) in one buffer
-            class LaunchData
+            // Collects data for the GPU in one buffer; GPU addresses of
+            // places in the buffer are filled in by upload()
+            class GpuData
             {
             public:
                 size_t add(const void* data, size_t size)
@@ -133,7 +138,8 @@ namespace fake
                     return offset;
                 }
 
-                // A program's variables, with pointers made visible to the GPU
+                // A program's or geometry's variables, with pointers made
+                // visible to the GPU
                 size_t add(const VarDecl* vars, HostMemory& memory)
                 {
                     size_t offset = add(vars->dataPtr, vars->sizeOfVarStruct);
@@ -155,12 +161,111 @@ namespace fake
                     return *(T*)(bytes.data() + offset);
                 }
 
+                // The uint64_t at offset becomes the GPU address of target
+                void pointer(size_t offset, size_t target)
+                {
+                    pointers.push_back({ offset, target });
+                }
+
+                id<MTLBuffer> upload()
+                {
+                    id<MTLBuffer> buffer = [device() newBufferWithLength:std::max<size_t>(bytes.size(), 16)
+                                                                 options:MTLResourceStorageModeShared];
+                    for (auto [offset, target] : pointers)
+                        at<uint64_t>(offset) = buffer.gpuAddress + target;
+                    std::memcpy(buffer.contents, bytes.data(), bytes.size());
+                    return buffer;
+                }
+
+            private:
                 std::vector<uint8_t> bytes;
+                std::vector<std::pair<size_t, size_t>> pointers;
             };
+
+            uint32_t programId(const Program* program)
+            {
+                return program != nullptr && program->isValid() ? uint32_t(uintptr_t(program->entryPointSym)) : 0;
+            }
+
+            bool waitFor(id<MTLCommandBuffer> commands, const char* what)
+            {
+                [commands commit];
+                [commands waitUntilCompleted];
+                if (commands.error == nil)
+                    return true;
+                FAKE_LOG(fake::logging::Level::Error) << "Metal " << what << " failed: "
+                                                      << commands.error.localizedDescription.UTF8String;
+                return false;
+            }
+
+            id<MTLAccelerationStructure> buildAccel(MTLAccelerationStructureDescriptor* desc)
+            {
+                MTLAccelerationStructureSizes sizes = [device() accelerationStructureSizesWithDescriptor:desc];
+                id<MTLAccelerationStructure> accel = [device() newAccelerationStructureWithSize:sizes.accelerationStructureSize];
+                id<MTLBuffer> scratch = [device() newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 1)
+                                                              options:MTLResourceStorageModePrivate];
+                id<MTLCommandBuffer> commands = [queue() commandBuffer];
+                id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
+                [encoder buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+                [encoder endEncoding];
+                return waitFor(commands, "acceleration structure build") ? accel : nil;
+            }
+
+            // An instance accel over the given primitive accels
+            id<MTLAccelerationStructure> buildInstances(NSArray* accels,
+                                                        const std::vector<MTLAccelerationStructureInstanceDescriptor>& instances)
+            {
+                id<MTLBuffer> buffer = [device() newBufferWithBytes:instances.data()
+                                                             length:std::max<size_t>(instances.size(), 1) * sizeof(instances[0])
+                                                            options:MTLResourceStorageModeShared];
+                MTLInstanceAccelerationStructureDescriptor* desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
+                desc.instancedAccelerationStructures = accels;
+                desc.instanceCount = instances.size();
+                desc.instanceDescriptorBuffer = buffer;
+                desc.instanceDescriptorType = MTLAccelerationStructureInstanceDescriptorTypeDefault;
+                return buildAccel(desc);
+            }
+
+            // m and result: 3x4, column-major
+            void invertAffine(const float* m, float* result)
+            {
+                float a = m[0], b = m[3], c = m[6];
+                float d = m[1], e = m[4], f = m[7];
+                float g = m[2], h = m[5], k = m[8];
+                float A = e * k - f * h, B = f * g - d * k, C = d * h - e * g;
+                float det = a * A + b * B + c * C;
+                float inv = det != 0.f ? 1.f / det : 0.f;
+                float r[9] = { A * inv, (c * h - b * k) * inv, (b * f - c * e) * inv,
+                               B * inv, (a * k - c * g) * inv, (c * d - a * f) * inv,
+                               C * inv, (b * g - a * h) * inv, (a * e - b * d) * inv };
+                // r is row-major; result columns: r's columns
+                for (int col = 0; col < 3; ++col)
+                    for (int row = 0; row < 3; ++row)
+                        result[col * 3 + row] = r[row * 3 + col];
+                for (int row = 0; row < 3; ++row)
+                    result[9 + row] = -(r[row * 3] * m[9] + r[row * 3 + 1] * m[10] + r[row * 3 + 2] * m[11]);
+            }
+
+            MTLAccelerationStructureInstanceDescriptor instance(const float* transform, uint32_t accelIndex)
+            {
+                static const float I[12] = { 1.f, 0.f, 0.f,  0.f, 1.f, 0.f,  0.f, 0.f, 1.f,  0.f, 0.f, 0.f };
+                const float* m = transform != nullptr ? transform : I;
+                MTLAccelerationStructureInstanceDescriptor d = {};
+                for (int c = 0; c < 4; ++c)
+                    for (int r = 0; r < 3; ++r)
+                        d.transformationMatrix.columns[c].elements[r] = m[c * 3 + r];
+                d.options = MTLAccelerationStructureInstanceOptionNone;
+                d.mask = 0xFF;
+                d.intersectionFunctionTableOffset = 0;
+                d.accelerationStructureIndex = accelIndex;
+                return d;
+            }
         } // namespace
 
         // Acceleration structure of a group; registers itself as its
-        // traversable's accessor
+        // traversable's accessor. Every group is traced through an
+        // instance accel (top): groups of geometries through one identity
+        // instance of their primitive accel.
         class Accel : public fake::Accel
         {
         public:
@@ -185,97 +290,47 @@ namespace fake
                 return accels;
             }
 
-            void reset(UserGeom**, std::size_t numUserGeoms) override
+            void reset(UserGeom** userGeoms, std::size_t numUserGeoms) override
             {
-                if (numUserGeoms > 0)
-                    FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: user geometry is not supported yet";
-                geoms.clear();
-                kind = TkNone;
+                clear();
+                geoms.assign(userGeoms, userGeoms + numUserGeoms);
+                kind = TkGeoms;
+                user = true;
             }
 
             void reset(TrianglesGeom** triGeoms, std::size_t numTriGeoms) override
             {
+                clear();
                 geoms.assign(triGeoms, triGeoms + numTriGeoms);
-                kind = TkTriangles;
+                kind = TkGeoms;
             }
 
-            void reset(Accel::SP*, unsigned*, float*, std::size_t numChildren) override
+            void reset(Accel::SP* children, unsigned* instIDs, float* transforms, std::size_t numChildren) override
             {
-                // A single identity instance is skipped (InstanceGroup)
-                if (numChildren > 1)
-                    FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: instances are not supported yet";
-                geoms.clear();
-                kind = TkNone;
+                clear();
+                this->children.assign(children, children + numChildren);
+                for (std::size_t i = 0; i < numChildren; ++i)
+                    this->instIDs.push_back(instIDs != nullptr ? instIDs[i] : unsigned(i));
+                if (transforms != nullptr)
+                    this->transforms.assign(transforms, transforms + numChildren * 12);
+                kind = TkInstances;
             }
 
             void build() override
             {
-                accel = nil;
-                if (kind != TkTriangles || geoms.empty())
-                    return;
-
                 @autoreleasepool
                 {
-                    // Vertices and indices are copied, as OWL buffers have
-                    // arbitrary offsets and strides
-                    NSMutableArray* descriptors = [NSMutableArray array];
-                    for (TrianglesGeom* geom : geoms)
+                    primitive = nil;
+                    top = nil;
+                    instanced.clear();
+                    if (kind == TkGeoms && !geoms.empty())
                     {
-                        size_t numVertices = geom->getVertexCount();
-                        size_t numTriangles = geom->getIndexCount();
-                        id<MTLBuffer> vertices = [device() newBufferWithLength:std::max<size_t>(numVertices, 1) * 12
-                                                                       options:MTLResourceStorageModeShared];
-                        id<MTLBuffer> indices = [device() newBufferWithLength:std::max<size_t>(numTriangles, 1) * 12
-                                                                      options:MTLResourceStorageModeShared];
-                        float* v = (float*)vertices.contents;
-                        for (size_t i = 0; i < numVertices; ++i)
-                        {
-                            owl::vec3f p = geom->getVertex(i);
-                            v[i * 3] = p.x;
-                            v[i * 3 + 1] = p.y;
-                            v[i * 3 + 2] = p.z;
-                        }
-                        uint32_t* idx = (uint32_t*)indices.contents;
-                        for (size_t i = 0; i < numTriangles; ++i)
-                        {
-                            owl::vec3i t = geom->getIndex(i);
-                            idx[i * 3] = uint32_t(t.x);
-                            idx[i * 3 + 1] = uint32_t(t.y);
-                            idx[i * 3 + 2] = uint32_t(t.z);
-                        }
-
-                        MTLAccelerationStructureTriangleGeometryDescriptor* d
-                                = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
-                        d.vertexBuffer = vertices;
-                        d.vertexStride = 12;
-                        d.vertexFormat = MTLAttributeFormatFloat3;
-                        d.indexBuffer = indices;
-                        d.indexType = MTLIndexTypeUInt32;
-                        d.triangleCount = numTriangles;
-                        d.opaque = YES;
-                        [descriptors addObject:d];
+                        primitive = user ? buildUserGeoms() : buildTriangles();
+                        if (primitive != nil)
+                            top = buildInstances(@[ primitive ], { instance(nullptr, 0) });
                     }
-
-                    MTLPrimitiveAccelerationStructureDescriptor* desc
-                            = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
-                    desc.geometryDescriptors = descriptors;
-
-                    MTLAccelerationStructureSizes sizes = [device() accelerationStructureSizesWithDescriptor:desc];
-                    accel = [device() newAccelerationStructureWithSize:sizes.accelerationStructureSize];
-                    id<MTLBuffer> scratch = [device() newBufferWithLength:std::max<NSUInteger>(sizes.buildScratchBufferSize, 1)
-                                                                  options:MTLResourceStorageModePrivate];
-                    id<MTLCommandBuffer> commands = [queue() commandBuffer];
-                    id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
-                    [encoder buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
-                    [encoder endEncoding];
-                    [commands commit];
-                    [commands waitUntilCompleted];
-                    if (commands.error != nil)
-                    {
-                        FAKE_LOG(fake::logging::Level::Error) << "Metal acceleration structure build failed: "
-                                                              << commands.error.localizedDescription.UTF8String;
-                        accel = nil;
-                    }
+                    else if (kind == TkInstances && !children.empty())
+                        buildInstanceGroup();
                 }
             }
 
@@ -284,10 +339,376 @@ namespace fake
                 build();
             }
 
+            // The accel of child i of an instance group if it can be
+            // instanced (only one level of instances is supported)
+            const Accel* child(size_t i) const
+            {
+                const Accel* c = dynamic_cast<const Accel*>(children[i].get());
+                return c != nullptr && c->kind == TkGeoms && c->primitive != nil ? c : nullptr;
+            }
+
             TraversableKind kind = TkNone;
-            std::vector<TrianglesGeom*> geoms;
-            id<MTLAccelerationStructure> accel = nil;
+            bool user = false;
+            std::vector<Geom*> geoms;
+            std::vector<Accel::SP> children;
+            std::vector<unsigned> instIDs;
+            std::vector<float> transforms;
+            id<MTLAccelerationStructure> primitive = nil;
+            id<MTLAccelerationStructure> top = nil;
+            std::vector<id<MTLAccelerationStructure>> instanced; // child primitive accels
+
+        private:
+            void clear()
+            {
+                kind = TkNone;
+                user = false;
+                geoms.clear();
+                children.clear();
+                instIDs.clear();
+                transforms.clear();
+            }
+
+            id<MTLAccelerationStructure> buildTriangles()
+            {
+                // Vertices and indices are copied, as OWL buffers have
+                // arbitrary offsets and strides
+                NSMutableArray* descriptors = [NSMutableArray array];
+                for (Geom* g : geoms)
+                {
+                    TrianglesGeom* geom = (TrianglesGeom*)g;
+                    size_t numVertices = geom->getVertexCount();
+                    size_t numTriangles = geom->getIndexCount();
+                    id<MTLBuffer> vertices = [device() newBufferWithLength:std::max<size_t>(numVertices, 1) * 12
+                                                                   options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> indices = [device() newBufferWithLength:std::max<size_t>(numTriangles, 1) * 12
+                                                                  options:MTLResourceStorageModeShared];
+                    float* v = (float*)vertices.contents;
+                    for (size_t i = 0; i < numVertices; ++i)
+                    {
+                        owl::vec3f p = geom->getVertex(i);
+                        v[i * 3] = p.x;
+                        v[i * 3 + 1] = p.y;
+                        v[i * 3 + 2] = p.z;
+                    }
+                    uint32_t* idx = (uint32_t*)indices.contents;
+                    for (size_t i = 0; i < numTriangles; ++i)
+                    {
+                        owl::vec3i t = geom->getIndex(i);
+                        idx[i * 3] = uint32_t(t.x);
+                        idx[i * 3 + 1] = uint32_t(t.y);
+                        idx[i * 3 + 2] = uint32_t(t.z);
+                    }
+
+                    MTLAccelerationStructureTriangleGeometryDescriptor* d
+                            = [MTLAccelerationStructureTriangleGeometryDescriptor descriptor];
+                    d.vertexBuffer = vertices;
+                    d.vertexStride = 12;
+                    d.vertexFormat = MTLAttributeFormatFloat3;
+                    d.indexBuffer = indices;
+                    d.indexType = MTLIndexTypeUInt32;
+                    d.triangleCount = numTriangles;
+                    d.opaque = !geom->hasAnyHitProg();
+                    [descriptors addObject:d];
+                }
+
+                MTLPrimitiveAccelerationStructureDescriptor* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                desc.geometryDescriptors = descriptors;
+                return buildAccel(desc);
+            }
+
+            // Bounding boxes come from the bounds programs, run on the GPU
+            id<MTLAccelerationStructure> buildUserGeoms()
+            {
+                HostMemory memory;
+                GpuData data;
+                std::vector<size_t> geomData;
+                for (Geom* g : geoms)
+                    geomData.push_back(data.add(g, memory));
+                id<MTLBuffer> geomBuffer = data.upload();
+
+                NSMutableArray* descriptors = [NSMutableArray array];
+                id<MTLCommandBuffer> commands = [queue() commandBuffer];
+                id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+                [encoder useResource:geomBuffer usage:MTLResourceUsageRead];
+                memory.use(encoder);
+                for (size_t i = 0; i < geoms.size(); ++i)
+                {
+                    UserGeom* geom = (UserGeom*)geoms[i];
+                    size_t primCount = geom->getPrimCount();
+                    id<MTLBuffer> boxes = [device() newBufferWithLength:std::max<size_t>(primCount, 1) * 24
+                                                                options:MTLResourceStorageModeShared];
+                    Bounds* bounds = geom->getBoundsProg();
+                    ModuleData* md = bounds != nullptr && bounds->module != nullptr
+                            ? (ModuleData*)bounds->module->handle : nullptr;
+                    if (md == nullptr || md->boundsPipeline == nil || programId(bounds) == 0)
+                        FAKE_LOG(fake::logging::Level::Error) << "Metal backend: no bounds program for user geometry";
+                    else if (primCount > 0)
+                    {
+                        BoundsArgs args = { programId(bounds), uint32_t(primCount) };
+                        [encoder setComputePipelineState:md->boundsPipeline];
+                        [encoder setBuffer:geomBuffer offset:geomData[i] atIndex:0];
+                        [encoder setBuffer:boxes offset:0 atIndex:1];
+                        [encoder setBytes:&args length:sizeof(args) atIndex:2];
+                        [encoder dispatchThreads:MTLSizeMake(primCount, 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+
+                    MTLAccelerationStructureBoundingBoxGeometryDescriptor* d
+                            = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
+                    d.boundingBoxBuffer = boxes;
+                    d.boundingBoxStride = 24;
+                    d.boundingBoxCount = primCount;
+                    d.opaque = NO;
+                    [descriptors addObject:d];
+                }
+                [encoder endEncoding];
+                if (!waitFor(commands, "bounds program launch"))
+                    return nil;
+
+                MTLPrimitiveAccelerationStructureDescriptor* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
+                desc.geometryDescriptors = descriptors;
+                return buildAccel(desc);
+            }
+
+            void buildInstanceGroup()
+            {
+                NSMutableArray* accels = [NSMutableArray array];
+                std::map<const Accel*, uint32_t> accelIndex;
+                std::vector<MTLAccelerationStructureInstanceDescriptor> instances;
+                for (size_t i = 0; i < children.size(); ++i)
+                {
+                    const Accel* c = child(i);
+                    if (c == nullptr)
+                    {
+                        FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: instance " << i
+                                << " skipped (nested instances are not supported)";
+                        MTLAccelerationStructureInstanceDescriptor d = instance(nullptr, 0);
+                        d.mask = 0;
+                        instances.push_back(d);
+                        continue;
+                    }
+                    auto it = accelIndex.find(c);
+                    if (it == accelIndex.end())
+                    {
+                        it = accelIndex.emplace(c, uint32_t(accelIndex.size())).first;
+                        [accels addObject:c->primitive];
+                        instanced.push_back(c->primitive);
+                    }
+                    instances.push_back(instance(transforms.empty() ? nullptr : transforms.data() + i * 12, it->second));
+                }
+                if (accels.count == 0)
+                    return;
+                top = buildInstances(accels, instances);
+            }
         };
+
+        // What the texture registry's accessors point to
+        struct TextureAccessor
+        {
+            id<MTLTexture> texture = nil;
+            id<MTLSamplerState> sampler = nil;
+            uint32_t dims = 0;
+
+            TextureAccessor()
+            {
+                live().insert(this);
+            }
+
+            ~TextureAccessor()
+            {
+                live().erase(this);
+            }
+
+            // Registry entries may outlive their textures
+            static std::set<const TextureAccessor*>& live()
+            {
+                static std::set<const TextureAccessor*> accessors;
+                return accessors;
+            }
+        };
+
+        namespace
+        {
+            MTLSamplerAddressMode addressMode(int cudaMode)
+            {
+                switch (cudaMode)
+                {
+                case cudaAddressModeWrap:
+                    return MTLSamplerAddressModeRepeat;
+                case cudaAddressModeMirror:
+                    return MTLSamplerAddressModeMirrorRepeat;
+                case cudaAddressModeBorder:
+                    return MTLSamplerAddressModeClampToBorderColor;
+                default:
+                    return MTLSamplerAddressModeClampToEdge;
+                }
+            }
+
+            int cudaAddressMode(OWLTextureAddressMode mode)
+            {
+                switch (mode)
+                {
+                case OWL_TEXTURE_WRAP:
+                    return cudaAddressModeWrap;
+                case OWL_TEXTURE_MIRROR:
+                    return cudaAddressModeMirror;
+                case OWL_TEXTURE_BORDER:
+                    return cudaAddressModeBorder;
+                default:
+                    return cudaAddressModeClamp;
+                }
+            }
+
+            id<MTLSamplerState> makeSampler(bool linear, const int cudaModes[3], bool normalized, bool floatTexels)
+            {
+                if (linear && floatTexels && !device().supports32BitFloatFiltering)
+                    linear = false;
+                MTLSamplerDescriptor* d = [MTLSamplerDescriptor new];
+                d.minFilter = linear ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
+                d.magFilter = d.minFilter;
+                d.normalizedCoordinates = normalized;
+                MTLSamplerAddressMode modes[3];
+                for (int i = 0; i < 3; ++i)
+                    modes[i] = normalized ? addressMode(cudaModes[i]) : MTLSamplerAddressModeClampToEdge;
+                d.sAddressMode = modes[0];
+                d.tAddressMode = modes[1];
+                d.rAddressMode = modes[2];
+                d.borderColor = MTLSamplerBorderColorTransparentBlack;
+                d.supportArgumentBuffers = YES;
+                return [device() newSamplerStateWithDescriptor:d];
+            }
+
+            id<MTLTexture> makeTexture(MTLPixelFormat format, uint32_t dims, uint32_t w, uint32_t h, uint32_t d,
+                                       const void* texels, size_t bytesPerRow)
+            {
+                MTLTextureDescriptor* desc = [MTLTextureDescriptor new];
+                desc.textureType = dims == 3 ? MTLTextureType3D : MTLTextureType2D;
+                desc.pixelFormat = format;
+                desc.width = std::max(w, 1u);
+                desc.height = std::max(h, 1u);
+                desc.depth = dims == 3 ? std::max(d, 1u) : 1;
+                desc.usage = MTLTextureUsageShaderRead;
+                desc.storageMode = MTLStorageModeShared;
+                id<MTLTexture> texture = [device() newTextureWithDescriptor:desc];
+                if (texels != nullptr)
+                    [texture replaceRegion:MTLRegionMake3D(0, 0, 0, desc.width, desc.height, desc.depth)
+                               mipmapLevel:0
+                                     slice:0
+                                 withBytes:texels
+                               bytesPerRow:bytesPerRow
+                             bytesPerImage:bytesPerRow * desc.height];
+                return texture;
+            }
+        } // namespace
+
+        class TextureStorage : public fake::TextureStorage
+        {
+        public:
+            const void* accessor() const override
+            {
+                return acc.texture != nil ? &acc : nullptr;
+            }
+
+            TextureAccessor acc;
+        };
+
+        // CUDA arrays: texels are copied into data(), and become a Metal
+        // texture when a texture object is created
+        class ArrayStorage : public fake::ArrayStorage
+        {
+        public:
+            ArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
+                : channels(numFloatChannels)
+                , width(width)
+                , height(std::max<size_t>(height, 1))
+                , dims(height <= 1 ? 1 : 2)
+                , texels(numFloatChannels * width * std::max<size_t>(height, 1))
+            {
+            }
+
+            char* data() override
+            {
+                return (char*)texels.data();
+            }
+
+            const void* createAccessor(const cudaTextureDesc& desc) override
+            {
+                // float3 has no Metal format: expanded to float4
+                std::vector<float> rgba;
+                const float* src = texels.data();
+                unsigned c = channels;
+                if (c == 3)
+                {
+                    rgba.resize(width * height * 4, 1.f);
+                    for (size_t i = 0; i < width * height; ++i)
+                        for (unsigned k = 0; k < 3; ++k)
+                            rgba[i * 4 + k] = texels[i * 3 + k];
+                    src = rgba.data();
+                    c = 4;
+                }
+                MTLPixelFormat format = c == 1 ? MTLPixelFormatR32Float
+                        : c == 2 ? MTLPixelFormatRG32Float : MTLPixelFormatRGBA32Float;
+
+                auto acc = std::make_unique<TextureAccessor>();
+                acc->texture = makeTexture(format, 2, uint32_t(width), uint32_t(height), 1, src, width * c * sizeof(float));
+                int modes[3] = { desc.addressMode[0], desc.addressMode[1], desc.addressMode[2] };
+                acc->sampler = makeSampler(desc.filterMode == cudaFilterModeLinear, modes, desc.normalizedCoords != 0, true);
+                acc->dims = dims;
+                accessors.push_back(std::move(acc));
+                return accessors.back().get();
+            }
+
+        private:
+            unsigned channels;
+            size_t width, height;
+            uint32_t dims;
+            std::vector<float> texels;
+            std::vector<std::unique_ptr<TextureAccessor>> accessors;
+        };
+
+        std::shared_ptr<fake::TextureStorage> createTextureStorage(
+                OWLTexelFormat texelFormat, uint32_t dims, uint32_t w, uint32_t h, uint32_t d,
+                const void* texels, OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
+                OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
+        {
+            MTLPixelFormat format;
+            size_t texelSize;
+            bool floatTexels = false;
+            switch (texelFormat)
+            {
+            case OWL_TEXEL_FORMAT_RGBA8:
+                format = colorSpace == OWL_COLOR_SPACE_SRGB ? MTLPixelFormatRGBA8Unorm_sRGB : MTLPixelFormatRGBA8Unorm;
+                texelSize = 4;
+                break;
+            case OWL_TEXEL_FORMAT_RGBA32F:
+                format = MTLPixelFormatRGBA32Float;
+                texelSize = 16;
+                floatTexels = true;
+                break;
+            case OWL_TEXEL_FORMAT_R8:
+                format = MTLPixelFormatR8Unorm;
+                texelSize = 1;
+                break;
+            case OWL_TEXEL_FORMAT_R32F:
+                format = MTLPixelFormatR32Float;
+                texelSize = 4;
+                floatTexels = true;
+                break;
+            default:
+                FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: texel format " << texelFormat
+                                                        << " not supported";
+                return std::make_shared<TextureStorage>();
+            }
+
+            auto storage = std::make_shared<TextureStorage>();
+            size_t bytesPerRow = linePitchInBytes != 0 ? linePitchInBytes : w * texelSize;
+            storage->acc.texture = makeTexture(format, dims, w, h, d, texels, bytesPerRow);
+            int mode = cudaAddressMode(addressMode);
+            int modes[3] = { mode, mode, mode };
+            storage->acc.sampler = makeSampler(filterMode == OWL_TEXTURE_LINEAR, modes, true, floatTexels);
+            storage->acc.dims = dims;
+            return storage;
+        }
 
         void* loadModule(const char* path)
         {
@@ -303,17 +724,37 @@ namespace fake
                     return nullptr;
                 }
 
-                id<MTLFunction> function = [library newFunctionWithName:@"fakeOwlLaunch"];
-                id<MTLComputePipelineState> pipeline = function == nil ? nil
-                        : [device() newComputePipelineStateWithFunction:function error:&error];
-                if (pipeline == nil)
+                id<MTLComputePipelineState> pipelines[2] = { nil, nil };
+                NSString* names[2] = { @"fakeOwlLaunch", @"fakeOwlBounds" };
+                for (int i = 0; i < 2; ++i)
                 {
-                    FAKE_LOG(fake::logging::Level::Error) << "Could not create the launch pipeline for " << path
-                            << (error != nil ? std::string(": ") + error.localizedDescription.UTF8String : "");
-                    return nullptr;
+                    id<MTLFunction> function = [library newFunctionWithName:names[i]];
+                    // Recursive programs (tracing from closest-hit) need a
+                    // call stack: as deep as the GPU's stack space allows
+                    for (NSUInteger depth = 32; function != nil && pipelines[i] == nil && depth >= 1; depth /= 2)
+                    {
+                        MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
+                        desc.computeFunction = function;
+                        desc.maxCallStackDepth = depth;
+                        error = nil;
+                        pipelines[i] = [device() newComputePipelineStateWithDescriptor:desc
+                                                                               options:MTLPipelineOptionNone
+                                                                            reflection:nil
+                                                                                 error:&error];
+                        if (pipelines[i] != nil && depth < 32)
+                            FAKE_LOG(fake::logging::Level::Warning) << "Metal backend: call stack depth limited to "
+                                                                    << depth << " for " << path;
+                    }
+                    if (pipelines[i] == nil)
+                    {
+                        FAKE_LOG(fake::logging::Level::Error) << "Could not create the " << names[i].UTF8String
+                                << " pipeline for " << path
+                                << (error != nil ? std::string(": ") + error.localizedDescription.UTF8String : "");
+                        return nullptr;
+                    }
                 }
 
-                return new ModuleData{ library, pipeline };
+                return new ModuleData{ library, pipelines[0], pipelines[1] };
             }
         }
 
@@ -327,117 +768,162 @@ namespace fake
             @autoreleasepool
             {
                 ModuleData* md = (ModuleData*)module->handle;
+                if (md == nullptr)
+                    return;
+
                 HostMemory memory;
-                LaunchData data;
+                GpuData data;
 
                 size_t launchOffset = data.add(nullptr, sizeof(MetalLaunch));
+                {
+                    MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
+                    launch.rayGen.programId = programId(rayGen);
+                    launch.launchDims[0] = uint32_t(w);
+                    launch.launchDims[1] = uint32_t(h);
+                }
+                data.pointer(launchOffset + offsetof(MetalLaunch, rayGen.sbtData), data.add(rayGen, memory));
+                if (params != nullptr)
+                    data.pointer(launchOffset + offsetof(MetalLaunch, launchParams), data.add(params, memory));
 
+                // Miss programs, one per ray type
                 std::vector<Miss*> miss;
                 for (int i = 0; module->haveMissProg(i); ++i)
                     miss.push_back(module->getMissProg(i));
                 size_t missOffset = data.add(nullptr, sizeof(Record) * miss.size());
-
-                std::vector<size_t> missData(miss.size());
+                data.at<MetalLaunch>(launchOffset).numMiss = uint32_t(miss.size());
+                data.pointer(launchOffset + offsetof(MetalLaunch, miss), missOffset);
                 for (size_t i = 0; i < miss.size(); ++i)
-                    if (miss[i] != nullptr && miss[i]->isValid())
-                        missData[i] = data.add(miss[i], memory);
-                size_t rayGenData = data.add(rayGen, memory);
-                size_t paramsData = params != nullptr ? data.add(params, memory) : 0;
+                {
+                    size_t r = missOffset + i * sizeof(Record);
+                    if (miss[i] == nullptr || programId(miss[i]) == 0)
+                        continue;
+                    data.at<Record>(r).programId = programId(miss[i]);
+                    data.pointer(r + offsetof(Record, sbtData), data.add(miss[i], memory));
+                }
 
-                // Traversables with the closest-hit programs and SBT data
-                // of their geometries
+                // Hit records of a group of geometries, per geometry and ray
+                // type; shared by all its instances
                 uint32_t numRayTypes = uint32_t(std::max(rayGen->getContext()->getRayTypeCount(), 1));
+                std::map<const Geom*, size_t> geomData;
+                std::map<const Accel*, size_t> hitRecords;
+                auto hitRecordsOf = [&](const Accel* a) -> size_t
+                {
+                    auto it = hitRecords.find(a);
+                    if (it != hitRecords.end())
+                        return it->second;
+                    size_t offset = data.add(nullptr, sizeof(HitRecord) * a->geoms.size() * numRayTypes);
+                    for (size_t g = 0; g < a->geoms.size(); ++g)
+                    {
+                        const Geom* geom = a->geoms[g];
+                        auto gd = geomData.find(geom);
+                        if (gd == geomData.end())
+                            gd = geomData.emplace(geom, data.add(geom, memory)).first;
+                        for (uint32_t rt = 0; rt < numRayTypes; ++rt)
+                        {
+                            size_t r = offset + (g * numRayTypes + rt) * sizeof(HitRecord);
+                            HitRecord& rec = data.at<HitRecord>(r);
+                            rec.closestHit = programId(geom->getClosestHitProg(int(rt)));
+                            rec.anyHit = programId(geom->getAnyHitProg(int(rt)));
+                            if (a->user)
+                                rec.intersection = programId(((const UserGeom*)geom)->getIntersectProg(int(rt)));
+                            data.pointer(r + offsetof(HitRecord, sbtData), gd->second);
+                        }
+                    }
+                    hitRecords[a] = offset;
+                    return offset;
+                };
+
+                // Traversables
                 size_t numTraversables = getNumTraversables();
                 const fake::Traversable* traversables = getTraversableList();
                 size_t traversablesOffset = data.add(nullptr, sizeof(Traversable) * numTraversables);
-                std::vector<const Accel*> accels(numTraversables, nullptr);
-                std::vector<size_t> hitOffsets(numTraversables);
-                std::vector<std::vector<size_t>> geomData(numTraversables);
-                std::map<const Geom*, size_t> geomDataOffsets;
+                {
+                    MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
+                    launch.numTraversables = uint32_t(numTraversables);
+                    launch.numRayTypes = numRayTypes;
+                }
+                data.pointer(launchOffset + offsetof(MetalLaunch, traversables), traversablesOffset);
+                std::set<id<MTLAccelerationStructure>> accels;
                 for (size_t i = 0; i < numTraversables; ++i)
                 {
                     const Accel* a = (const Accel*)traversables[i].accessor;
-                    if (a == nullptr || !Accel::live().count(a) || a->accel == nil)
+                    if (a == nullptr || !Accel::live().count(a) || a->top == nil)
                         continue;
-                    accels[i] = a;
-                    hitOffsets[i] = data.add(nullptr, sizeof(Record) * a->geoms.size() * numRayTypes);
-                    for (const TrianglesGeom* g : a->geoms)
+                    accels.insert(a->top);
+                    size_t numInstances = a->kind == TkGeoms ? 1 : a->children.size();
+                    size_t instancesOffset = data.add(nullptr, sizeof(Instance) * numInstances);
+                    for (size_t k = 0; k < numInstances; ++k)
                     {
-                        auto it = geomDataOffsets.find(g);
-                        if (it == geomDataOffsets.end())
-                            it = geomDataOffsets.emplace(g, data.add(g, memory)).first;
-                        geomData[i].push_back(it->second);
+                        const Accel* c = a->kind == TkGeoms ? a : a->child(k);
+                        size_t r = instancesOffset + k * sizeof(Instance);
+                        if (c == nullptr)
+                            continue;
+                        accels.insert(c->primitive);
+                        size_t hit = hitRecordsOf(c);
+                        Instance& inst = data.at<Instance>(r);
+                        inst.numGeoms = uint32_t(c->geoms.size());
+                        inst.instID = a->kind == TkGeoms ? ~0u : a->instIDs[k];
+                        static const float I[12] = { 1.f, 0.f, 0.f,  0.f, 1.f, 0.f,  0.f, 0.f, 1.f,  0.f, 0.f, 0.f };
+                        const float* m = a->kind == TkInstances && !a->transforms.empty()
+                                ? a->transforms.data() + k * 12 : I;
+                        std::memcpy(inst.objectToWorld, m, sizeof(inst.objectToWorld));
+                        invertAffine(m, inst.worldToObject);
+                        data.pointer(r + offsetof(Instance, hit), hit);
                     }
+                    size_t t = traversablesOffset + i * sizeof(Traversable);
+                    Traversable& trav = data.at<Traversable>(t);
+                    trav.accel = a->top.gpuResourceID._impl;
+                    trav.kind = a->kind;
+                    trav.numInstances = uint32_t(numInstances);
+                    data.pointer(t + offsetof(Traversable, instances), instancesOffset);
                 }
 
-                id<MTLBuffer> buffer = [device() newBufferWithLength:data.bytes.size()
-                                                             options:MTLResourceStorageModeShared];
-                uint64_t base = buffer.gpuAddress;
-
-                MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
-                launch.rayGen.sbtData = base + rayGenData;
-                launch.rayGen.programId = uint32_t(uintptr_t(rayGen->entryPointSym));
-                launch.miss = base + missOffset;
-                launch.numMiss = uint32_t(miss.size());
-                launch.launchParams = params != nullptr ? base + paramsData : 0;
-                launch.traversables = base + traversablesOffset;
-                launch.numTraversables = uint32_t(numTraversables);
-                launch.numRayTypes = numRayTypes;
-                for (size_t i = 0; i < numTraversables; ++i)
+                // Textures
+                size_t numTextures = getNumTextures();
+                const fake::Texture::Reference* textures = getTextureList();
+                size_t texturesOffset = data.add(nullptr, sizeof(Texture) * numTextures);
                 {
-                    const Accel* a = accels[i];
-                    if (a == nullptr)
+                    MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
+                    launch.numTextures = uint32_t(numTextures);
+                    launch.textureHandleBase = uint64_t(uintptr_t(textures));
+                    launch.textureHandleStride = uint32_t(sizeof(fake::Texture::Reference));
+                }
+                data.pointer(launchOffset + offsetof(MetalLaunch, textures), texturesOffset);
+                std::vector<id<MTLTexture>> usedTextures;
+                for (size_t i = 0; i < numTextures; ++i)
+                {
+                    const TextureAccessor* acc = (const TextureAccessor*)textures[i].accessor;
+                    if (acc == nullptr || !TextureAccessor::live().count(acc) || acc->texture == nil)
                         continue;
-                    Traversable& t = data.at<Traversable>(traversablesOffset + i * sizeof(Traversable));
-                    t.accel = a->accel.gpuResourceID._impl;
-                    t.kind = a->kind;
-                    t.numGeoms = uint32_t(a->geoms.size());
-                    t.hit = base + hitOffsets[i];
-                    for (size_t g = 0; g < a->geoms.size(); ++g)
-                        for (uint32_t rt = 0; rt < numRayTypes; ++rt)
-                        {
-                            ClosestHit* ch = a->geoms[g]->getClosestHitProg(int(rt));
-                            Record& rec = data.at<Record>(hitOffsets[i] + (g * numRayTypes + rt) * sizeof(Record));
-                            rec.sbtData = base + geomData[i][g];
-                            rec.programId = ch != nullptr && ((Program*)ch)->isValid()
-                                    ? uint32_t(uintptr_t(((Program*)ch)->entryPointSym)) : 0;
-                        }
+                    Texture& t = data.at<Texture>(texturesOffset + i * sizeof(Texture));
+                    if (acc->dims == 3)
+                        t.texture3D = acc->texture.gpuResourceID._impl;
+                    else
+                        t.texture2D = acc->texture.gpuResourceID._impl;
+                    t.sampler = acc->sampler.gpuResourceID._impl;
+                    t.dims = acc->dims;
+                    usedTextures.push_back(acc->texture);
                 }
-                launch.launchDims[0] = uint32_t(w);
-                launch.launchDims[1] = uint32_t(h);
-                for (size_t i = 0; i < miss.size(); ++i)
-                {
-                    Record& record = data.at<Record>(missOffset + i * sizeof(Record));
-                    if (miss[i] != nullptr && miss[i]->isValid())
-                    {
-                        record.sbtData = base + missData[i];
-                        record.programId = uint32_t(uintptr_t(miss[i]->entryPointSym));
-                    }
-                }
-                std::memcpy(buffer.contents, data.bytes.data(), data.bytes.size());
+
+                id<MTLBuffer> buffer = data.upload();
 
                 id<MTLCommandBuffer> commands = [queue() commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
                 [encoder setComputePipelineState:md->pipeline];
                 [encoder setBuffer:buffer offset:launchOffset atIndex:0];
                 [encoder useResource:buffer usage:MTLResourceUsageRead];
-                for (const Accel* a : accels)
-                    if (a != nullptr)
-                        [encoder useResource:a->accel usage:MTLResourceUsageRead];
+                for (id<MTLAccelerationStructure> a : accels)
+                    [encoder useResource:a usage:MTLResourceUsageRead];
+                for (id<MTLTexture> t : usedTextures)
+                    [encoder useResource:t usage:MTLResourceUsageRead];
                 memory.use(encoder);
                 [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), NSUInteger(h), 1)
                    threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
                 [encoder endEncoding];
-                [commands commit];
-                [commands waitUntilCompleted];
-
-                if (commands.error != nil)
-                    FAKE_LOG(fake::logging::Level::Error) << "Metal launch failed: "
-                                                          << commands.error.localizedDescription.UTF8String;
+                waitFor(commands, "launch");
                 memory.copyBack();
             }
         }
-
     } // metal
 
     Accel::SP createAccel()
@@ -445,25 +931,31 @@ namespace fake
         return std::make_shared<metal::Accel>();
     }
 
-    //--- Textures: not supported yet ---------------------
+    //--- Textures (TextureBackend.h); sampled on the GPU only ---
 
     std::shared_ptr<TextureStorage> createTextureStorage(
-            OWLTexelFormat, uint32_t, uint32_t, const void*,
-            OWLTextureFilterMode, OWLTextureAddressMode, OWLTextureColorSpace, uint32_t)
+            OWLTexelFormat texelFormat, uint32_t size_x, uint32_t size_y, const void* texels,
+            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
+            OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
     {
-        return nullptr;
+        return metal::createTextureStorage(texelFormat, 2, size_x, size_y, 1, texels,
+                                           filterMode, addressMode, colorSpace, linePitchInBytes);
     }
 
     std::shared_ptr<TextureStorage> createTextureStorage(
-            OWLTexelFormat, uint32_t, uint32_t, uint32_t, const void*,
-            OWLTextureFilterMode, OWLTextureAddressMode, OWLTextureColorSpace, uint32_t)
+            OWLTexelFormat texelFormat, uint32_t size_x, uint32_t size_y, uint32_t size_z, const void* texels,
+            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
+            OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
     {
-        return nullptr;
+        return metal::createTextureStorage(texelFormat, 3, size_x, size_y, size_z, texels,
+                                           filterMode, addressMode, colorSpace, linePitchInBytes);
     }
 
-    std::unique_ptr<ArrayStorage> createArrayStorage(unsigned, size_t, size_t)
+    std::unique_ptr<ArrayStorage> createArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
     {
-        return nullptr;
+        if (numFloatChannels < 1 || numFloatChannels > 4)
+            return nullptr;
+        return std::make_unique<metal::ArrayStorage>(numFloatChannels, width, height);
     }
 
     void sampleTexture1D(float4& result, cudaTextureObject_t, float)

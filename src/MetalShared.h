@@ -11,11 +11,17 @@
 #ifdef __METAL_VERSION__
 #include <metal_raytracing>
 #define FAKE_OWL_GPU_PTR(T) device const T*
-#define FAKE_OWL_PRIMITIVE_ACCEL ::metal::raytracing::primitive_acceleration_structure
+#define FAKE_OWL_INSTANCE_ACCEL ::metal::raytracing::instance_acceleration_structure
+#define FAKE_OWL_TEXTURE2D ::metal::texture2d<float>
+#define FAKE_OWL_TEXTURE3D ::metal::texture3d<float>
+#define FAKE_OWL_SAMPLER ::metal::sampler
 #else
 #include <cstdint>
 #define FAKE_OWL_GPU_PTR(T) uint64_t
-#define FAKE_OWL_PRIMITIVE_ACCEL uint64_t // MTLResourceID
+#define FAKE_OWL_INSTANCE_ACCEL uint64_t // MTLResourceID
+#define FAKE_OWL_TEXTURE2D uint64_t
+#define FAKE_OWL_TEXTURE3D uint64_t
+#define FAKE_OWL_SAMPLER uint64_t
 #endif
 
 namespace fake
@@ -30,21 +36,62 @@ namespace fake
             uint32_t pad;
         };
 
+        // The programs and SBT data of a geometry for one ray type
+        struct HitRecord
+        {
+            FAKE_OWL_GPU_PTR(void) sbtData;
+            uint32_t closestHit; // program ids, 0: none
+            uint32_t anyHit;
+            uint32_t intersection;
+            uint32_t pad;
+        };
+
+        // An instance of a group of geometries, with hit records per
+        // geometry and ray type: hit[geomIndex * numRayTypes + rayType]
+        // (groups of geometries: one identity instance)
+        struct Instance
+        {
+            FAKE_OWL_GPU_PTR(HitRecord) hit;
+            uint32_t numGeoms;
+            uint32_t instID; // ~0: not instanced
+            // 3x4, column-major (as optixGet*TransformMatrix())
+            float objectToWorld[12];
+            float worldToObject[12];
+        };
+
         enum TraversableKind : uint32_t
         {
             TkNone,
-            TkTriangles,
+            TkGeoms,     // a group of geometries (traced through one identity instance)
+            TkInstances, // a group of instances
         };
 
-        // A traversable (fakeOwl's TraversableHandle::index), with the
-        // closest-hit program and SBT data of each geometry and ray type
-        // (hit[geomIndex * numRayTypes + rayType])
+        // A traversable (fakeOwl's TraversableHandle::index); its
+        // instance accel's instance i is instances[i]
         struct Traversable
         {
-            FAKE_OWL_PRIMITIVE_ACCEL accel;
-            FAKE_OWL_GPU_PTR(Record) hit;
+            FAKE_OWL_INSTANCE_ACCEL accel;
+            FAKE_OWL_GPU_PTR(Instance) instances;
             uint32_t kind;
-            uint32_t numGeoms;
+            uint32_t numInstances;
+        };
+
+        // A texture (fakeOwl's texture registry entry; 1D textures are 2D
+        // textures of height 1)
+        struct Texture
+        {
+            FAKE_OWL_TEXTURE2D texture2D;
+            FAKE_OWL_TEXTURE3D texture3D;
+            FAKE_OWL_SAMPLER sampler;
+            uint32_t dims; // 0: none
+            uint32_t pad;
+        };
+
+        // Arguments of the bounds kernel
+        struct BoundsArgs
+        {
+            uint32_t programId;
+            uint32_t primCount;
         };
 
         struct MetalLaunch
@@ -53,6 +100,11 @@ namespace fake
             FAKE_OWL_GPU_PTR(Record) miss; // one per ray type
             FAKE_OWL_GPU_PTR(Traversable) traversables;
             FAKE_OWL_GPU_PTR(void) launchParams;
+            FAKE_OWL_GPU_PTR(Texture) textures;
+            // texture handles are host addresses of the registry entries
+            uint64_t textureHandleBase;
+            uint32_t textureHandleStride;
+            uint32_t numTextures;
             uint32_t numMiss;
             uint32_t numTraversables;
             uint32_t numRayTypes;

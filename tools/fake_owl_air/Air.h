@@ -45,8 +45,11 @@ namespace air
     };
 
     // Id of an OptiX program (FNV-1a of its name, e.g. __miss__miss); the
-    // runtime calls programs by id through fakeOwlCallProgram(state, id),
-    // which --optix defines. fakeOwl's Metal backend computes the same ids.
+    // runtime calls programs by id through fakeOwlCall<Kind>(state, id)
+    // (Kind: RayGen, ClosestHit, AnyHit, Intersection, Miss), and bounds
+    // programs through fakeOwlCallBounds(state, id, geomData, bounds,
+    // primID), which --optix defines. fakeOwl's Metal backend
+    // computes the same ids.
     inline uint32_t programId(llvm::StringRef name)
     {
         uint32_t h = 2166136261u;

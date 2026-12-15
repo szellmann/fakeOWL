@@ -1,12 +1,14 @@
 // Copyright 2026 Stefan Zellmann
 // SPDX-License-Identifier: Apache-2.0
 
+#include <map>
 #include <set>
 
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DebugInfo.h>
+#include <llvm/IR/IRBuilder.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/PassManager.h>
@@ -47,6 +49,62 @@ namespace air
         }
     }
 
+    // Intrinsics without an AIR equivalent, expanded into integer
+    // operations on the bits of the float (scalar or vector)
+    static bool expandIntrinsic(IntrinsicInst& call)
+    {
+        Intrinsic::ID id = call.getIntrinsicID();
+        if (id != Intrinsic::copysign && id != Intrinsic::is_fpclass)
+            return false;
+
+        IRBuilder<> b(&call);
+        Value* x = call.getArgOperand(0);
+        Type* ft = x->getType();
+        unsigned bits = ft->getScalarSizeInBits();
+        Type* it = ft->isVectorTy() ? VectorType::get(b.getIntNTy(bits), cast<VectorType>(ft)->getElementCount())
+                                    : (Type*)b.getIntNTy(bits);
+        auto c = [&](const APInt& v) { return ConstantInt::get(it, v); };
+        APInt sign = APInt::getSignMask(bits);
+        APInt mag = ~sign;
+        unsigned mantissa = APFloat::semanticsPrecision(ft->getScalarType()->getFltSemantics()) - 1;
+        APInt inf = APInt::getBitsSet(bits, mantissa, bits - 1);
+        APInt quiet = APInt::getOneBitSet(bits, mantissa - 1);
+        APInt minNormal = APInt::getOneBitSet(bits, mantissa);
+
+        Value* xi = b.CreateBitCast(x, it);
+        Value* result = nullptr;
+        if (id == Intrinsic::copysign)
+        {
+            Value* yi = b.CreateBitCast(call.getArgOperand(1), it);
+            Value* r = b.CreateOr(b.CreateAnd(xi, c(mag)), b.CreateAnd(yi, c(sign)));
+            result = b.CreateBitCast(r, ft);
+        }
+        else
+        {
+            unsigned mask = unsigned(cast<ConstantInt>(call.getArgOperand(1))->getZExtValue());
+            Value* abs = b.CreateAnd(xi, c(mag));
+            Value* neg = b.CreateICmpNE(b.CreateAnd(xi, c(sign)), c(APInt(bits, 0)));
+            Value* pos = b.CreateNot(neg);
+            Value* isInf = b.CreateICmpEQ(abs, c(inf));
+            Value* isNan = b.CreateICmpUGT(abs, c(inf));
+            Value* isQuiet = b.CreateICmpNE(b.CreateAnd(abs, c(quiet)), c(APInt(bits, 0)));
+            Value* isZero = b.CreateICmpEQ(abs, c(APInt(bits, 0)));
+            Value* isSub = b.CreateAnd(b.CreateICmpULT(abs, c(minNormal)), b.CreateNot(isZero));
+            Value* isNormal = b.CreateAnd(b.CreateICmpUGE(abs, c(minNormal)), b.CreateICmpULT(abs, c(inf)));
+            Value* classes[10] = {
+                b.CreateAnd(isNan, b.CreateNot(isQuiet)), b.CreateAnd(isNan, isQuiet),
+                b.CreateAnd(isInf, neg), b.CreateAnd(isNormal, neg), b.CreateAnd(isSub, neg), b.CreateAnd(isZero, neg),
+                b.CreateAnd(isZero, pos), b.CreateAnd(isSub, pos), b.CreateAnd(isNormal, pos), b.CreateAnd(isInf, pos) };
+            result = ConstantInt::getFalse(call.getType());
+            for (unsigned i = 0; i < 10; ++i)
+                if (mask & (1u << i))
+                    result = b.CreateOr(result, classes[i]);
+        }
+        call.replaceAllUsesWith(result);
+        call.eraseFromParent();
+        return true;
+    }
+
     // Intrinsics that only carry information for the optimizer
     static bool isDroppable(const IntrinsicInst& call)
     {
@@ -79,6 +137,9 @@ namespace air
             for (const char* p : prefixes)
                 if (f.getName().find(p) == 0)
                     entries.push_back({ f.getName().str(), {} });
+            // OWL's bounds programs: (const void* geomData, box3f& bounds, int primID)
+            if (f.getName().find("__boundsFunc__") == 0)
+                entries.push_back({ f.getName().str(), { SpaceDevice, SpaceThread } });
         }
         return entries;
     }
@@ -142,9 +203,37 @@ namespace air
             for (BasicBlock& bb : f)
                 for (Instruction& inst : make_early_inc_range(bb))
                     if (auto* call = dyn_cast<IntrinsicInst>(&inst))
+                    {
                         if (isDroppable(*call))
                             call->eraseFromParent();
+                        else
+                            expandIntrinsic(*call);
+                    }
             expandConstantExprs(f);
+        }
+
+        // OptiX launch params (a global the host writes before each
+        // launch): Metal has no mutable globals, so they come from the
+        // runtime (fakeOwlLaunchParams(), which gets the state as well)
+        if (GlobalVariable* lp = module.getGlobalVariable("optixLaunchParams"); lp && options.passState)
+        {
+            PointerType* ptr = PointerType::get(module.getContext(), 0);
+            FunctionCallee get = module.getOrInsertFunction("fakeOwlLaunchParams", FunctionType::get(ptr, false));
+            std::map<Function*, Value*> perFunction;
+            lp->removeDeadConstantUsers();
+            for (Use& use : make_early_inc_range(lp->uses()))
+            {
+                auto* inst = dyn_cast<Instruction>(use.getUser());
+                if (!inst)
+                    continue;
+                Function* f = inst->getFunction();
+                Value*& value = perFunction[f];
+                if (!value)
+                    value = CallInst::Create(get, "launchParams", &*f->getEntryBlock().getFirstInsertionPt());
+                use.set(value);
+            }
+            if (lp->use_empty())
+                lp->eraseFromParent();
         }
     }
 } // air

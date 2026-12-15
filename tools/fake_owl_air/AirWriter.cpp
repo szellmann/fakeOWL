@@ -71,6 +71,14 @@ namespace air
             { Intrinsic::fma, "fma", false, 3 },      { Intrinsic::fmuladd, "fma", false, 3 },
         };
 
+        // C math library functions without LLVM intrinsics (float versions
+        // end in f: atanf, ...)
+        const char* libmFunctions[] = {
+            "sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+            "exp", "exp2", "exp10", "log", "log2", "log10", "pow", "sqrt", "fabs",
+            "floor", "ceil", "trunc", "round", "rint", "fmin", "fmax", "fmod",
+        };
+
         struct IntIntrinsic
         {
             Intrinsic::ID id;
@@ -327,6 +335,19 @@ namespace air
                 std::string name = callee->getName().str();
                 unsigned numArgs = ci.arg_size();
                 bool pure = false;
+
+                if (callee->isDeclaration() && !callee->isIntrinsic())
+                    for (const char* f : libmFunctions)
+                    {
+                        Type* t = ci.getType();
+                        if (name == std::string(f) + "f" && t->isFloatTy() || name == f && t->isDoubleTy())
+                        {
+                            bool fast = std::string(f) != "fmod" && ci.getFastMathFlags().approxFunc();
+                            name = std::string("air.") + (fast ? "fast_" : "") + f + "." + typeSuffix(t);
+                            pure = true;
+                            break;
+                        }
+                    }
 
                 if (auto* ii = dyn_cast<IntrinsicInst>(&ci))
                 {
@@ -639,26 +660,44 @@ namespace air
 
         if (options.passState)
         {
-            std::map<uint32_t, std::string> ids;
-            for (const Entry& e : options.entries)
-            {
-                uint32_t id = programId(e.name);
-                if (ids.count(id))
-                    diag.error("programs " + ids[id] + " and " + e.name + " have the same id");
-                ids[id] = e.name;
-            }
             std::string state = ptrType(SpaceThread) + " %state";
-            out << "define void @fakeOwlCallProgram(" << state << ", i32 %id) #0 {\n";
-            out << "entry:\n  switch i32 %id, label %done [";
-            unsigned n = 0;
-            for (auto& [id, name] : ids)
-                out << "\n    i32 " << int32_t(id) << ", label %p" << n++;
-            out << "\n  ]\n";
-            n = 0;
-            for (auto& [id, name] : ids)
-                out << "p" << n++ << ":\n  call void @" << quoted(name) << "(" << state
-                    << ")\n  br label %done\n";
-            out << "done:\n  ret void\n}\n\n";
+            std::string boundsParams = ", " + ptrType(SpaceDevice) + " %geomData, " + ptrType(SpaceThread)
+                    + " %bounds, i32 %primID";
+            auto dispatcher = [&](const char* name, const char* prefix)
+            {
+                bool bounds = std::string(prefix) == "__boundsFunc__";
+                std::map<uint32_t, std::string> ids;
+                for (const Entry& e : options.entries)
+                {
+                    if (e.name.find(prefix) != 0)
+                        continue;
+                    uint32_t id = programId(e.name);
+                    if (ids.count(id))
+                        diag.error("programs " + ids[id] + " and " + e.name + " have the same id");
+                    ids[id] = e.name;
+                }
+                std::string params = state + ", i32 %id" + (bounds ? boundsParams : "");
+                std::string args = state + (bounds ? boundsParams : "");
+                out << "define void @" << name << "(" << params << ") #0 {\n";
+                out << "entry:\n  switch i32 %id, label %done [";
+                unsigned n = 0;
+                for (auto& [id, program] : ids)
+                    out << "\n    i32 " << int32_t(id) << ", label %p" << n++;
+                out << "\n  ]\n";
+                n = 0;
+                for (auto& [id, program] : ids)
+                    out << "p" << n++ << ":\n  call void @" << quoted(program) << "(" << args
+                        << ")\n  br label %done\n";
+                out << "done:\n  ret void\n}\n\n";
+            };
+            // One per kind of program, so that the call graph has no
+            // cycles unless programs trace from closest-hit or miss
+            dispatcher("fakeOwlCallRayGen", "__raygen__");
+            dispatcher("fakeOwlCallClosestHit", "__closesthit__");
+            dispatcher("fakeOwlCallAnyHit", "__anyhit__");
+            dispatcher("fakeOwlCallIntersection", "__intersection__");
+            dispatcher("fakeOwlCallMiss", "__miss__");
+            dispatcher("fakeOwlCallBounds", "__boundsFunc__");
         }
 
         for (auto& [name, decl] : w.declarations)
