@@ -237,6 +237,7 @@ namespace fake
                     return value - it->host < it->size ? it->gpu + (value - it->host) : value;
                 }
 
+                // Valid until the next add()
                 template <typename T>
                 T& at(size_t offset)
                 {
@@ -1116,6 +1117,8 @@ namespace fake
                         if (c == nullptr)
                             continue;
                         accels.insert(c->instanceable());
+                        // before taking inst: adding them may move data's bytes
+                        size_t hit = c->kind == TkInstances ? 0 : hitRecordsOf(c);
                         Instance& inst = data.at<Instance>(r);
                         inst.instID = a->kind == TkGeoms ? ~0u : a->instIDs[k];
                         inst.child = ~0u;
@@ -1124,7 +1127,7 @@ namespace fake
                         else
                         {
                             inst.numGeoms = uint32_t(c->geoms.size());
-                            data.pointer(r + offsetof(Instance, hit), hitRecordsOf(c));
+                            data.pointer(r + offsetof(Instance, hit), hit);
                         }
                         static const float I[12] = { 1.f, 0.f, 0.f,  0.f, 1.f, 0.f,  0.f, 0.f, 1.f,  0.f, 0.f, 0.f };
                         const float* m = a->kind == TkInstances && !a->transforms.empty()
