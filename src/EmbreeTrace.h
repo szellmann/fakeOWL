@@ -120,6 +120,7 @@ namespace fake
             userGeometry = inst.child->userGeometry;
             hit.geom = inst.child->geoms[rh.hit.geomID];
             hit.instID = inst.instID;
+            hit.instIndex = rh.hit.instID[0];
             hit.objectRayOrigin = embree::transformPoint(inst.worldToObjectTransform, ray.origin);
             hit.objectRayDirection = embree::transformVector(inst.worldToObjectTransform, ray.direction);
         }
@@ -137,6 +138,7 @@ namespace fake
         hit.hit = true;
         hit.t = rh.ray.tfar;
         hit.primID = rh.hit.primID;
+        hit.sbtGASIndex = rh.hit.geomID;
         hit.triangleBarycentricU = rh.hit.u;
         hit.triangleBarycentricV = rh.hit.v;
         // Like the Visionaray backend: user geometry hits report hitKind 0
@@ -152,6 +154,8 @@ namespace fake
                 ProgramCallArgs ahArgs;
                 ahArgs.primID = hit.primID;
                 ahArgs.instID = hit.instID;
+                ahArgs.instIndex = hit.instIndex;
+                ahArgs.sbtGASIndex = hit.sbtGASIndex;
                 ahArgs.triangleBarycentricU = hit.triangleBarycentricU;
                 ahArgs.triangleBarycentricV = hit.triangleBarycentricV;
                 ahArgs.hitKind = hit.hitKind;

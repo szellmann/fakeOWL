@@ -45,6 +45,8 @@ namespace fake
 
         unsigned primID = 0;
         unsigned instID = ~0U;
+        unsigned instIndex = 0;
+        unsigned sbtGASIndex = 0;
 
         float triangleBarycentricU = 0.f;
         float triangleBarycentricV = 0.f;

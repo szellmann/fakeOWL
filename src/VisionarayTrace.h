@@ -37,6 +37,8 @@ namespace visionaray
             fake::ProgramCallArgs ahArgs;
             ahArgs.primID = hr.prim_id;
             ahArgs.instID = hr.instID;
+            ahArgs.instIndex = hr.instIndex;
+            ahArgs.sbtGASIndex = hr.geom_id;
             ahArgs.triangleBarycentricU = hr.u;
             ahArgs.triangleBarycentricV = hr.v;
             ahArgs.hitKind = hr.hitKind;
@@ -81,6 +83,8 @@ namespace fake
         pl.p0 = ray.p0;
         pl.p1 = ray.p1;
         pl.rayType = ray.rayType;
+        pl.instID = ~0U;
+        pl.instIndex = 0;
         pl.visibilityMask = ray.visibilityMask;
         pl.rayFlags = ray.rayFlags;
         pl.tmax = ray.tmax; // that's the tmax that's always updated as in OptiX
@@ -113,6 +117,8 @@ namespace fake
         hit.t = hr.t;
         hit.primID = hr.prim_id;
         hit.instID = hr.instID;
+        hit.instIndex = hr.instIndex;
+        hit.sbtGASIndex = hr.geom_id;
         hit.triangleBarycentricU = hr.u;
         hit.triangleBarycentricV = hr.v;
         hit.hitKind = hr.hitKind;

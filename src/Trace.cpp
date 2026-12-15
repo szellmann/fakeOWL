@@ -101,6 +101,8 @@ void optixTrace(OptixTraversableHandle handle,
             fake::ProgramCallArgs args;
             args.primID = hr.primID;
             args.instID = hr.instID;
+            args.instIndex = hr.instIndex;
+            args.sbtGASIndex = hr.sbtGASIndex;
             args.triangleBarycentricU = hr.triangleBarycentricU;
             args.triangleBarycentricV = hr.triangleBarycentricV;
             args.hitKind = hr.hitKind;

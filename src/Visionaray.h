@@ -63,6 +63,7 @@ namespace visionaray
         unsigned rayType;
 
         unsigned instID;
+        unsigned instIndex;
 
         OptixVisibilityMask visibilityMask;
         unsigned rayFlags;
@@ -84,6 +85,7 @@ namespace visionaray
     struct HitRecord : visionaray::hit_record<Ray, visionaray::primitive<unsigned>>
     {
         unsigned instID = ~0U;
+        unsigned instIndex = 0;
 
         visionaray::mat4x3 objectToWorldTransform;
         visionaray::mat4x3 worldToObjectTransform;
@@ -112,7 +114,10 @@ namespace visionaray
             }
 
             if (src.instID != ~0U)
+            {
                 dst.instID = src.instID;
+                dst.instIndex = src.instIndex;
+            }
 
             dst.objectRayOrigin = src.objectRayOrigin;
             dst.objectRayDirection = src.objectRayDirection;
@@ -173,6 +178,8 @@ namespace visionaray
         fake::ProgramCallArgs args;
         args.primID = prim.prim_id;
         args.instID = r.payload->instID;
+        args.instIndex = r.payload->instIndex;
+        args.sbtGASIndex = prim.geom_id;
         args.objectToWorldTransform = r.payload->objectToWorldTransform.data();
         args.worldToObjectTransform = r.payload->worldToObjectTransform.data();
         args.worldRayOrigin = fake::toVec3f(r.payload->worldRayOrigin);
@@ -264,6 +271,7 @@ namespace visionaray
                 aabb bounds;
 
                 unsigned instID;
+                unsigned instIndex;
 
                 mat4x3 objectToWorldTransform;
                 mat4x3 worldToObjectTransform;
@@ -435,6 +443,7 @@ namespace visionaray
         result.geom = geom;
         result.kind = kind;
         result.instID = r.payload->instID;
+        result.instIndex = r.payload->instIndex;
         result.objectToWorldTransform = r.payload->objectToWorldTransform;
         result.worldToObjectTransform = r.payload->worldToObjectTransform;
         result.objectRayOrigin = r.ori;
@@ -515,16 +524,19 @@ namespace visionaray
     static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference::Instance& bvh)
     {
         unsigned prevInstID = r.payload->instID;
+        unsigned prevInstIndex = r.payload->instIndex;
         mat4x3 prevO2w = r.payload->objectToWorldTransform;
         mat4x3 prevW2o = r.payload->worldToObjectTransform;
 
         r.payload->instID = bvh.instID;
+        r.payload->instIndex = bvh.instIndex;
         r.payload->objectToWorldTransform = bvh.objectToWorldTransform;
         r.payload->worldToObjectTransform = bvh.worldToObjectTransform;
 
         HitRecord hr = closest_hit(r, &bvh.accessor, &bvh.accessor + 1);
 
         r.payload->instID = prevInstID;
+        r.payload->instIndex = prevInstIndex;
         r.payload->objectToWorldTransform = prevO2w;
         r.payload->worldToObjectTransform = prevW2o;
 

@@ -24,6 +24,8 @@ namespace fake
         ProgramType type;
         unsigned primID;
         unsigned instID;
+        unsigned instIndex;
+        unsigned sbtGASIndex;
         float triangleBarycentricU;
         float triangleBarycentricV;
         unsigned hitKind;

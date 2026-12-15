@@ -207,6 +207,7 @@ namespace fake
             ProgramCallArgs callArgs;
             callArgs.primID = args->primID;
             callArgs.instID = ~0U;
+            callArgs.sbtGASIndex = args->geomID;
             callArgs.objectToWorldTransform = identity;
             callArgs.worldToObjectTransform = identity;
 
@@ -215,6 +216,7 @@ namespace fake
             {
                 const GroupAccel::Instance& inst = ctx->accel->instances[embreeInstID];
                 callArgs.instID = inst.instID;
+                callArgs.instIndex = embreeInstID;
                 callArgs.objectToWorldTransform = inst.objectToWorldTransform;
                 callArgs.worldToObjectTransform = inst.worldToObjectTransform;
             }

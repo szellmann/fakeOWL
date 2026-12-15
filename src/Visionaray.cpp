@@ -339,6 +339,7 @@ namespace visionaray
 
                 // Create visionaray instance
                 prims[i] = child->inst(toInstanceTransform(asInstanceGroup.transforms[i]));
+                prims[i].instIndex = unsigned(i);
                 prims[i].bounds = transformBounds(child->ref().bounds, asInstanceGroup.transforms[i]);
             }
 

@@ -44,6 +44,18 @@ inline unsigned optixGetInstanceId()
     return fake::currentProgramState().instID;
 }
 
+/* Returns the index of the instance in its instance group */
+inline unsigned optixGetInstanceIndex()
+{
+    return fake::currentProgramState().instIndex;
+}
+
+/* Returns the index of the geometry in its geometry group */
+inline unsigned optixGetSbtGASIndex()
+{
+    return fake::currentProgramState().sbtGASIndex;
+}
+
 inline unsigned optixGetHitKind()
 {
     return fake::currentProgramState().hitKind;

@@ -32,6 +32,8 @@ namespace fake
     {
         unsigned primID = 0;
         unsigned instID = 0;
+        unsigned instIndex = 0;
+        unsigned sbtGASIndex = 0;
 
         float triangleBarycentricU = 0.f;
         float triangleBarycentricV = 0.f;
@@ -85,6 +87,8 @@ namespace fake
         {
             state->primID = args.primID;
             state->instID = args.instID;
+            state->instIndex = args.instIndex;
+            state->sbtGASIndex = args.sbtGASIndex;
             for (int i = 0; i < 12; ++i)
             {
                 state->objectToWorldTransform[i] = args.objectToWorldTransform[i];
