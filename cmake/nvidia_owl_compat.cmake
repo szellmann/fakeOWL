@@ -2,16 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Builds projects written for NVIDIA's OWL against fakeOwl, without changing
-# them. Load it with the project's first project() call:
+# them. Load it with the project's first project() call, from an installed
+# fakeOwl:
 #
 #   cmake -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=<fakeOwl>/lib/cmake/owl/nvidia_owl_compat.cmake ...
+#
+# or from a fakeOwl source tree that the project adds with add_subdirectory()
+# (e.g. in place of its OWL submodule):
+#
+#   cmake -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=<fakeOwl source>/cmake/nvidia_owl_compat.cmake ...
 #
 # (CMake 3.24 or newer; it uses CMAKE_PROJECT_INCLUDE itself, use
 # CMAKE_PROJECT_<name>_INCLUDE for further includes.) It provides what such
 # projects get from OWL's own CMake code:
 #
 #   - the targets owl::owl and owl::owl_static (projects that add OWL with
-#     add_subdirectory() only if owl::owl does not exist yet skip that);
+#     add_subdirectory() only if owl::owl does not exist yet skip that;
+#     from a source tree, they come from that add_subdirectory());
 #   - embed_ptx(), with OWL's signature: compiles the device code with the
 #     host compiler, as fake_owl_compile_and_embed() does, and provides
 #     the embedded symbols (<source name>_ptx by default) in OUTPUT_TARGET.
@@ -29,13 +36,14 @@ cmake_minimum_required(VERSION 3.24)
 # package
 get_property(_fake_owl_compat_loaded GLOBAL PROPERTY FAKE_OWL_NVIDIA_COMPAT_LOADED)
 if (_fake_owl_compat_loaded)
-  if (NOT TARGET owl::owl)
+  # Installed (next to owlConfig.cmake): import the package
+  if (NOT TARGET owl::owl AND EXISTS "${CMAKE_CURRENT_LIST_DIR}/owlConfig.cmake")
     find_package(owl REQUIRED CONFIG HINTS "${CMAKE_CURRENT_LIST_DIR}")
     if (NOT OWL_IS_FAKE)
       message(FATAL_ERROR "nvidia_owl_compat.cmake: the owl package found is not fakeOwl")
     endif()
   endif()
-  if (NOT TARGET owl::owl_static)
+  if (TARGET owl::owl AND NOT TARGET owl::owl_static)
     add_library(owl::owl_static ALIAS owl::owl)
   endif()
   return()

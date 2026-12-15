@@ -8,7 +8,14 @@ set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} ${PROJECT_SOURCE_DIR}/cmake)
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
-option(BUILD_SHARED_LIBS "Build all libraries as shared libraries instead of static" ON)
+# Added to another project with add_subdirectory() (e.g. as its OWL
+# submodule): a shared library as well, without changing the project's
+# default
+if (CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  option(BUILD_SHARED_LIBS "Build all libraries as shared libraries instead of static" ON)
+elseif (NOT DEFINED BUILD_SHARED_LIBS)
+  set(BUILD_SHARED_LIBS ON)
+endif()
 option(FAKE_OWL_BUILD_SAMPLES "Build the Samples?" OFF)
 option(FAKE_OWL_BUILD_TESTS "Build the image tests? (needs the samples)" OFF)
 
@@ -35,13 +42,18 @@ add_subdirectory(src)
 
 set(fakeOwl_LIBRARY ${fakeOwl_LIBRARY} PARENT_SCOPE)
 
+# fake_owl_compile_and_embed() and friends, for the samples and for projects
+# that add fakeOwl with add_subdirectory()
+if (FAKE_OWL_BUILD_SAMPLES OR NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  include(cmake/configure_fake_owl.cmake)
+endif()
+
 #--- test application -------------------------------------
 
 
 
 #--- samples ----------------------------------------------
 if (FAKE_OWL_BUILD_SAMPLES)
-  include(cmake/configure_fake_owl.cmake)
   include_directories(${QT_OWL_INCLUDES})
   include_directories(${PROJECT_SOURCE_DIR})
   add_subdirectory(submodules/glfw)

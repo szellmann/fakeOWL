@@ -113,7 +113,7 @@ elseif (FAKE_OWL_BACKEND STREQUAL "metal")
 
     # The GPU runtime, linked with every module's programs (see
     # fake_owl_compile_and_embed)
-    set(FAKE_OWL_METAL_RUNTIME ${CMAKE_BINARY_DIR}/fakeOwlMetalRuntime.air CACHE INTERNAL "")
+    set(FAKE_OWL_METAL_RUNTIME ${PROJECT_BINARY_DIR}/fakeOwlMetalRuntime.air CACHE INTERNAL "")
     # Deployment target of every metal compile and link step: the runtime,
     # the device code and the link that joins them must all build the same
     # AIR version. It must match the target triple and !air.version (2.6,
@@ -142,9 +142,9 @@ add_library(owl ${HEADERS} ${SOURCES})
 set_target_properties(owl PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
 target_link_libraries(owl PUBLIC ${CMAKE_DL_LIBS} ${CMAKE_THREAD_LIBS_INIT})
 target_include_directories(owl INTERFACE
-  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include>
-  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include/owl>
-  $<BUILD_INTERFACE:${CMAKE_SOURCE_DIR}/include/owl/fakeOwl>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/owl>
+  $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include/owl/fakeOwl>
   $<INSTALL_INTERFACE:include>
   $<INSTALL_INTERFACE:include/owl>
   $<INSTALL_INTERFACE:include/owl/fakeOwl>
@@ -174,6 +174,8 @@ if (FAKE_OWL_BACKEND STREQUAL "visionaray")
     message(STATUS "fakeOwl Visionaray backend BVH width: ${BVH_WIDTH}")
 endif()
 add_library(owl::owl ALIAS owl)
+# NVIDIA's OWL has both (projects that add fakeOwl with add_subdirectory())
+add_library(owl::owl_static ALIAS owl)
 
 # =========================================================
 # Install
