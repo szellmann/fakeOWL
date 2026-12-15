@@ -95,8 +95,35 @@ elseif (FAKE_OWL_BACKEND STREQUAL "embree")
     )
     set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_EMBREE FAKE_OWL_HAVE_TBB)
     set(BACKEND_LIBRARIES embree TBB::tbb)
+elseif (FAKE_OWL_BACKEND STREQUAL "metal")
+    if (NOT APPLE)
+        message(FATAL_ERROR "The Metal backend needs macOS")
+    endif()
+    set(BACKEND_HEADERS
+        Metal.h
+        MetalParallel.h
+        MetalShared.h
+        MetalTrace.h
+    )
+    set(BACKEND_SOURCES
+        Metal.mm
+    )
+    set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_METAL)
+    set(BACKEND_LIBRARIES "-framework Metal" "-framework Foundation")
+
+    # The GPU runtime, linked with every module's programs (see
+    # fake_owl_compile_and_embed)
+    set(FAKE_OWL_METAL_RUNTIME ${CMAKE_BINARY_DIR}/fakeOwlMetalRuntime.air CACHE INTERNAL "")
+    add_custom_command(
+        OUTPUT ${FAKE_OWL_METAL_RUNTIME}
+        COMMAND xcrun -sdk macosx metal -c ${CMAKE_CURRENT_SOURCE_DIR}/MetalRuntime.metal
+                -o ${FAKE_OWL_METAL_RUNTIME}
+        DEPENDS MetalRuntime.metal MetalShared.h
+        VERBATIM
+    )
+    add_custom_target(fakeOwlMetalRuntime ALL DEPENDS ${FAKE_OWL_METAL_RUNTIME})
 else()
-    message(FATAL_ERROR "Unknown FAKE_OWL_BACKEND: ${FAKE_OWL_BACKEND} (supported: visionaray, embree)")
+    message(FATAL_ERROR "Unknown FAKE_OWL_BACKEND: ${FAKE_OWL_BACKEND} (supported: visionaray, embree, metal)")
 endif()
 
 set(HEADERS ${HEADERS} ${BACKEND_HEADERS})

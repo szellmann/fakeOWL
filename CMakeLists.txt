@@ -13,8 +13,8 @@ option(FAKE_OWL_BUILD_SAMPLES "Build the Samples?" OFF)
 option(FAKE_OWL_BUILD_TESTS "Build the image tests? (needs the samples)" OFF)
 
 # Ray tracing backend: decides tracing, textures and the parallel loop
-set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray|embree)")
-set_property(CACHE FAKE_OWL_BACKEND PROPERTY STRINGS visionaray embree)
+set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray|embree|metal)")
+set_property(CACHE FAKE_OWL_BACKEND PROPERTY STRINGS visionaray embree metal)
 
 # Visionaray backend: branching factor of the BVHs over geometry. "auto"
 # uses 8-wide BVHs with AVX2, 4-wide ones otherwise (SSE4.1, NEON, none).
@@ -24,6 +24,12 @@ set_property(CACHE FAKE_OWL_VISIONARAY_BVH_WIDTH PROPERTY STRINGS auto 4 8)
 include_directories(${PROJECT_SOURCE_DIR}/include)
 include_directories(${PROJECT_SOURCE_DIR}/include/owl)
 include_directories(${PROJECT_SOURCE_DIR}/include/owl/fakeOwl)
+
+# Metal backend: device code is converted for the GPU with fake_owl_air
+if (FAKE_OWL_BACKEND STREQUAL "metal")
+  enable_language(OBJC OBJCXX)
+  add_subdirectory(tools/fake_owl_air)
+endif()
 
 add_subdirectory(src)
 

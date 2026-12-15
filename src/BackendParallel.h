@@ -21,6 +21,8 @@
 #include "VisionarayParallel.h"
 #elif defined(FAKE_OWL_BACKEND_EMBREE)
 #include "EmbreeParallel.h"
+#elif defined(FAKE_OWL_BACKEND_METAL)
+#include "MetalParallel.h"
 #else
 #error "No backend selected, set FAKE_OWL_BACKEND in CMake"
 #endif

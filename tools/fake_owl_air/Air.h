@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <string>
 #include <vector>
@@ -42,6 +43,17 @@ namespace air
         bool passState = false;
         std::string runtimePrefix = "fakeOwl";
     };
+
+    // Id of an OptiX program (FNV-1a of its name, e.g. __miss__miss); the
+    // runtime calls programs by id through fakeOwlCallProgram(state, id),
+    // which --optix defines. fakeOwl's Metal backend computes the same ids.
+    inline uint32_t programId(llvm::StringRef name)
+    {
+        uint32_t h = 2166136261u;
+        for (char c : name)
+            h = (h ^ uint8_t(c)) * 16777619u;
+        return h;
+    }
 
     // The OptiX programs defined in the module (__raygen__..., etc.)
     std::vector<Entry> optixPrograms(const llvm::Module& module);

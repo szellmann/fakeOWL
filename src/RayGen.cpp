@@ -7,6 +7,9 @@
 
 #include "Context.h"
 #include "Logging.h"
+#ifdef FAKE_OWL_BACKEND_METAL
+#include "Metal.h"
+#endif
 #include "Module.h"
 #include "Params.h"
 #include "ProgramCalls.h"
@@ -31,6 +34,11 @@ namespace fake
             FAKE_LOG(fake::logging::Level::Error) << "Cannot launch ray gen program: " << name << " - forgot to call buildPrograms()?!";;
             return;
         }
+
+#ifdef FAKE_OWL_BACKEND_METAL
+        metal::launch(module, this, dims, 1, params);
+        return;
+#endif
 
         if (params != nullptr)
         {
@@ -80,6 +88,11 @@ namespace fake
             FAKE_LOG(fake::logging::Level::Error) << "Cannot launch ray gen program: " << name << " - forgot to call buildPrograms()?!";;
             return;
         }
+
+#ifdef FAKE_OWL_BACKEND_METAL
+        metal::launch(module, this, w, h, params);
+        return;
+#endif
 
         if (params != nullptr)
         {

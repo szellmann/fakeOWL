@@ -17,6 +17,11 @@ if (LLVM_VERSION_MAJOR VERSION_LESS 15)
 endif()
 message(STATUS "fake_owl_air: using LLVM ${LLVM_PACKAGE_VERSION} from ${LLVM_DIR}")
 
+# The clang of the same LLVM, for compiling device code to IR (fakeOwl's
+# Metal backend)
+set(FAKE_OWL_AIR_CLANG "${LLVM_TOOLS_BINARY_DIR}/clang++" CACHE FILEPATH
+    "clang that compiles device code to IR for fake_owl_air (LLVM ${LLVM_PACKAGE_VERSION} or older)")
+
 add_executable(fake_owl_air
   main.cpp
   Prepare.cpp

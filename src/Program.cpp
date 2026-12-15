@@ -10,6 +10,9 @@
 #endif
 
 #include "Logging.h"
+#ifdef FAKE_OWL_BACKEND_METAL
+#include "Metal.h"
+#endif
 #include "Module.h"
 #include "Program.h"
 
@@ -27,7 +30,13 @@ namespace fake
         std::string s = str.str();
         FAKE_LOG_DBG << "Qualified name of program: " << s;
 
+#ifdef FAKE_OWL_BACKEND_METAL
+        // Programs are called by id on the GPU (a module without the
+        // program ignores the id)
+        entryPointSym = module->handle != nullptr ? (void*)uintptr_t(metal::programId(s)) : nullptr;
+#else
         entryPointSym = dlsym(module->handle, s.c_str());
+#endif
 
         if (entryPointSym != nullptr)
             FAKE_LOG_DBG << "Success!";

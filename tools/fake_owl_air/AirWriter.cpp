@@ -636,6 +636,31 @@ namespace air
                 out << w.global(g);
 
         out << functions << "\n";
+
+        if (options.passState)
+        {
+            std::map<uint32_t, std::string> ids;
+            for (const Entry& e : options.entries)
+            {
+                uint32_t id = programId(e.name);
+                if (ids.count(id))
+                    diag.error("programs " + ids[id] + " and " + e.name + " have the same id");
+                ids[id] = e.name;
+            }
+            std::string state = ptrType(SpaceThread) + " %state";
+            out << "define void @fakeOwlCallProgram(" << state << ", i32 %id) #0 {\n";
+            out << "entry:\n  switch i32 %id, label %done [";
+            unsigned n = 0;
+            for (auto& [id, name] : ids)
+                out << "\n    i32 " << int32_t(id) << ", label %p" << n++;
+            out << "\n  ]\n";
+            n = 0;
+            for (auto& [id, name] : ids)
+                out << "p" << n++ << ":\n  call void @" << quoted(name) << "(" << state
+                    << ")\n  br label %done\n";
+            out << "done:\n  ret void\n}\n\n";
+        }
+
         for (auto& [name, decl] : w.declarations)
             out << decl << "\n";
 

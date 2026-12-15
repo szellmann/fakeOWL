@@ -19,6 +19,8 @@
 #include "VisionarayTrace.h"
 #elif defined(FAKE_OWL_BACKEND_EMBREE)
 #include "EmbreeTrace.h"
+#elif defined(FAKE_OWL_BACKEND_METAL)
+#include "MetalTrace.h"
 #else
 #error "No backend selected, set FAKE_OWL_BACKEND in CMake"
 #endif

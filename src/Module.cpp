@@ -12,6 +12,9 @@
 #include "ClosestHit.h"
 #include "Intersect.h"
 #include "Logging.h"
+#ifdef FAKE_OWL_BACKEND_METAL
+#include "Metal.h"
+#endif
 #include "Miss.h"
 #include "Module.h"
 #include "RayGen.h"
@@ -21,6 +24,10 @@ namespace fake
     Module::Module(const char* lib)
     {
         FAKE_LOG_DBG << "Creating module from library: " << lib;
+#ifdef FAKE_OWL_BACKEND_METAL
+        handle = metal::loadModule(lib);
+        return;
+#endif
         handle = dlopen(lib, RTLD_NOW);
         if (handle != nullptr)
             FAKE_LOG_DBG << "Success!";
@@ -60,7 +67,11 @@ namespace fake
             UnregisterManagedResource(programEntries[i].handle);
         }
 
+#ifdef FAKE_OWL_BACKEND_METAL
+        metal::releaseModule(handle);
+#else
         dlclose(handle);
+#endif
     }
 
     void Module::buildPrograms()
