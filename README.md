@@ -25,7 +25,7 @@ Projects that are set up for NVIDIA's OWL (using OWL's `embed_ptx()` and the `ow
 cmake -DCMAKE_PROJECT_TOP_LEVEL_INCLUDES=<fakeOwl install>/lib/cmake/owl/nvidia_owl_compat.cmake ...
 ```
 
-It provides the OWL targets (so that projects skip adding their OWL submodule), an `embed_ptx()` with OWL's signature, and removes CUDA from the `project()` languages so that `.cu` files are compiled as C++.
+It provides the OWL targets (so that projects skip adding their OWL submodule), an `embed_ptx()` with OWL's signature, and removes CUDA from the `project()` languages so that `.cu` files are compiled as C++. Kernel launches in host code (`kernel<<<grid, block>>>(args)`) are rewritten into C++ and run on the CPU, on the backend's threads like ray generation programs; as kernel threads run independently of each other, kernels that use `__syncthreads()`, `__shared__` memory or warp functions are not supported.
 
 That's mostly it. _Some_ platform-specific CUDA stuff works, but most of it (obviously) doesn't. Have a look at the [fake/cuda.h](/include/owl/fakeOwl/fake/cuda.h) and [fakeOwl/optix.h](/include/owl/fakeOwl/fake/optix.h) files. The OptiX functions should _eventually_ be ported in their entirety but the CUDA stuff is only there for convenience. BTW, there is a `clock64()` implementation in `fake/cuda.h` that you should use instead of `clock()` on x86, as the latter will perform syscalls and is awfully slow (some of the owl samples use `clock()`).
 

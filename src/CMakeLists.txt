@@ -46,6 +46,7 @@ set(SOURCES
     Group.cpp
     InstanceGroup.cpp
     Intersect.cpp
+    KernelLaunch.cpp
     Logging.cpp
     Miss.cpp
     Module.cpp
@@ -191,6 +192,7 @@ install(FILES
     ${PROJECT_SOURCE_DIR}/cmake/configure_fake_owl.cmake
     ${PROJECT_SOURCE_DIR}/cmake/optix_launch_params_shim.cpp
     ${PROJECT_SOURCE_DIR}/cmake/nvidia_owl_compat.cmake
+    ${PROJECT_SOURCE_DIR}/cmake/fake_owl_rewrite_launches.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/owl
 )
 

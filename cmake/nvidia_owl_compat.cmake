@@ -18,7 +18,9 @@
 #
 # It also makes project(... LANGUAGES ... CUDA) work without a CUDA
 # compiler: CUDA is dropped from the languages, and the project's .cu
-# files are compiled as C++.
+# files are compiled as C++. Host code .cu files are compiled from a copy
+# in which fake_owl_rewrite_launches.cmake has turned kernel launches
+# (kernel<<<grid, block>>>(args)) into C++ that runs them on the CPU.
 
 cmake_minimum_required(VERSION 3.24)
 
@@ -39,6 +41,8 @@ if (_fake_owl_compat_loaded)
   return()
 endif()
 set_property(GLOBAL PROPERTY FAKE_OWL_NVIDIA_COMPAT_LOADED TRUE)
+set_property(GLOBAL PROPERTY FAKE_OWL_REWRITE_LAUNCHES
+  "${CMAKE_CURRENT_LIST_DIR}/fake_owl_rewrite_launches.cmake")
 set(CMAKE_PROJECT_INCLUDE "${CMAKE_CURRENT_LIST_FILE}")
 
 # Compile a .cu file as C++ (fakeOwl's CUDA headers stand in for CUDA's)
@@ -92,25 +96,76 @@ function(embed_ptx)
   add_dependencies(${EMBED_PTX_OUTPUT_TARGET} ${deviceTargets})
 endfunction()
 
-# project(): drop CUDA from the languages; at the end of the directory, compile
-# the .cu files of its targets as C++
-function(_fake_owl_compile_directory_cu_as_cxx)
+# Host code .cu file: generate the C++ file to compile in its place, with
+# the kernel launches rewritten, and set result to its path
+function(_fake_owl_rewrite_launches source result)
+  get_filename_component(input "${source}" ABSOLUTE BASE_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+  file(RELATIVE_PATH rel "${CMAKE_CURRENT_SOURCE_DIR}" "${input}")
+  if (rel MATCHES "^\\.\\./" OR IS_ABSOLUTE "${rel}")
+    string(MD5 hash "${input}")
+    get_filename_component(name "${input}" NAME)
+    set(rel "${hash}/${name}")
+  endif()
+  set(output "${CMAKE_CURRENT_BINARY_DIR}/fakeOwlHostCode/${rel}.cpp")
+  set(${result} "${output}" PARENT_SCOPE)
+
+  # once per directory (the file may be in several targets)
+  get_property(done DIRECTORY PROPERTY FAKE_OWL_REWRITTEN_SOURCES)
+  if ("${output}" IN_LIST done)
+    return()
+  endif()
+  set_property(DIRECTORY APPEND PROPERTY FAKE_OWL_REWRITTEN_SOURCES "${output}")
+
+  get_property(script GLOBAL PROPERTY FAKE_OWL_REWRITE_LAUNCHES)
+  add_custom_command(OUTPUT "${output}"
+    COMMAND ${CMAKE_COMMAND} -DINPUT=${input} -DOUTPUT=${output} -P ${script}
+    DEPENDS "${input}" "${script}"
+    COMMENT "Rewriting kernel launches in ${rel}"
+    VERBATIM)
+
+  foreach(property COMPILE_DEFINITIONS COMPILE_OPTIONS COMPILE_FLAGS INCLUDE_DIRECTORIES)
+    get_source_file_property(value "${input}" ${property})
+    if (NOT value STREQUAL "NOTFOUND")
+      set_property(SOURCE "${output}" PROPERTY ${property} "${value}")
+    endif()
+  endforeach()
+  # #include "file" from the original's directory, before other directories
+  get_filename_component(dir "${input}" DIRECTORY)
+  if (MSVC)
+    set_property(SOURCE "${output}" APPEND PROPERTY INCLUDE_DIRECTORIES "${dir}")
+  else()
+    set_property(SOURCE "${output}" APPEND PROPERTY COMPILE_OPTIONS "-iquote${dir}")
+  endif()
+endfunction()
+
+# project(): drop CUDA from the languages; at the end of the directory,
+# compile the .cu files of its targets as C++. Device code .cu files are
+# already C++ then (embed_ptx() made them), host code .cu files are
+# replaced with the C++ files _fake_owl_rewrite_launches() generates.
+function(_fake_owl_compile_directory_cu)
   get_property(targets DIRECTORY PROPERTY BUILDSYSTEM_TARGETS)
   foreach(target ${targets})
     get_target_property(type ${target} TYPE)
-    if (type STREQUAL "INTERFACE_LIBRARY")
+    if (NOT type MATCHES "^(EXECUTABLE|STATIC_LIBRARY|SHARED_LIBRARY|MODULE_LIBRARY|OBJECT_LIBRARY)$")
       continue()
     endif()
     get_target_property(sources ${target} SOURCES)
+    set(newSources)
+    set(changed FALSE)
     foreach(source ${sources})
       get_filename_component(ext "${source}" LAST_EXT)
-      if (ext STREQUAL ".cu")
+      if (ext STREQUAL ".cu" AND NOT source MATCHES "\\$<")
         get_source_file_property(lang "${source}" LANGUAGE)
         if (NOT lang STREQUAL "CXX")
-          fake_owl_compile_cu_as_cxx("${source}")
+          _fake_owl_rewrite_launches("${source}" source)
+          set(changed TRUE)
         endif()
       endif()
+      list(APPEND newSources "${source}")
     endforeach()
+    if (changed)
+      set_property(TARGET ${target} PROPERTY SOURCES "${newSources}")
+    endif()
   endforeach()
 endfunction()
 
@@ -119,7 +174,7 @@ macro(project)
   list(FIND _fake_owl_project_args CUDA _fake_owl_cuda_index)
   if (NOT _fake_owl_cuda_index EQUAL -1)
     list(REMOVE_AT _fake_owl_project_args ${_fake_owl_cuda_index})
-    cmake_language(DEFER CALL _fake_owl_compile_directory_cu_as_cxx)
+    cmake_language(DEFER CALL _fake_owl_compile_directory_cu)
   endif()
   _project(${_fake_owl_project_args})
 endmacro()

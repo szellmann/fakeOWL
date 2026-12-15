@@ -262,3 +262,14 @@ cudaError_t cudaCreateTextureObject(cudaTextureObject_t* pTexObject,
 }
 
 
+
+// Kernel launches (fake::parallelFor is in KernelLaunch.cpp)
+
+namespace fake
+{
+    KernelBuiltins& kernelBuiltins()
+    {
+        static thread_local KernelBuiltins builtins = {};
+        return builtins;
+    }
+} // fake

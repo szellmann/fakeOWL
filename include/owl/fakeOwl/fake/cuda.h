@@ -12,6 +12,7 @@
 #endif
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -447,16 +448,32 @@ struct dim3 {
     dim3(unsigned x) : x(x), y(1), z(1) {}
     dim3(unsigned x, unsigned y) : x(x), y(y), z(1) {}
     dim3(unsigned x, unsigned y, unsigned z) : x(x), y(y), z(z) {}
+    dim3(uint3 v) : x(v.x), y(v.y), z(v.z) {}
     operator uint3() const { return { x, y, z }; }
 #endif
     unsigned x, y, z;
 };
 
-/* TODO: these are just dummies: */
-static thread_local dim3 threadIdx;
-static thread_local dim3 blockDim;
-static thread_local dim3 blockIdx;
-static thread_local dim3 gridDim;
+namespace fake
+{
+    // CUDA's built-in variables, of the kernel thread a thread runs
+    struct KernelBuiltins
+    {
+        uint3 threadIdx;
+        uint3 blockIdx;
+        dim3 blockDim;
+        dim3 gridDim;
+    };
+
+    // In libowl, one per thread: shared by all modules, so that a kernel
+    // can be launched from another file (or library) than its own
+    KernelBuiltins& kernelBuiltins();
+}
+
+static thread_local const uint3& threadIdx = fake::kernelBuiltins().threadIdx;
+static thread_local const uint3& blockIdx = fake::kernelBuiltins().blockIdx;
+static thread_local const dim3& blockDim = fake::kernelBuiltins().blockDim;
+static thread_local const dim3& gridDim = fake::kernelBuiltins().gridDim;
 
 /* Driver API typedefs */
 struct CUarray_st;
@@ -679,6 +696,73 @@ FAKE_CUDA_ATOMIC_MINMAX(unsigned int)
 FAKE_CUDA_ATOMIC_MINMAX(long long)
 FAKE_CUDA_ATOMIC_MINMAX(unsigned long long)
 #undef FAKE_CUDA_ATOMIC_MINMAX
+
+// ------------------------------------------------------------------
+// Kernel launches: fakeOwl's CMake code rewrites kernel<<<config>>>(args)
+// into fake::launchKernel(fake::LaunchConfig(config), <calls kernel>, args)
+// ------------------------------------------------------------------
+
+namespace fake
+{
+    struct LaunchConfig
+    {
+        // Shared memory size and stream are ignored: there is no __shared__
+        // memory, and launches are synchronous
+        template <typename... Ignored>
+        LaunchConfig(dim3 grid, dim3 block, const Ignored&...)
+            : grid(grid), block(block)
+        {
+        }
+
+        dim3 grid, block;
+    };
+
+    // In libowl: calls func(data, i) for i in [0, n), in parallel on the
+    // backend's threads (as ray gen launches)
+    void parallelFor(size_t n, void (*func)(void* data, size_t i), void* data);
+
+    // Runs one kernel thread per index, as a ray gen launch runs one program
+    // per pixel. Kernel threads run independently of each other, so
+    // kernels that synchronize the threads of a block, or share memory
+    // between them, cannot run.
+    // The arguments are copied once, for all threads, as by CUDA.
+    template <typename Kernel, typename... Args>
+    void launchKernel(const LaunchConfig& config, Kernel kernel, Args... args)
+    {
+        const dim3 grid = config.grid;
+        const dim3 block = config.block;
+        const size_t threadsPerBlock = size_t(block.x) * block.y * block.z;
+        const size_t numThreads = size_t(grid.x) * grid.y * grid.z * threadsPerBlock;
+
+        auto runThread = [&](size_t index)
+        {
+            size_t b = index / threadsPerBlock;
+            size_t t = index % threadsPerBlock;
+
+            KernelBuiltins& builtins = kernelBuiltins();
+            builtins.gridDim = grid;
+            builtins.blockDim = block;
+            builtins.blockIdx = { unsigned(b % grid.x),
+                                  unsigned(b / grid.x % grid.y),
+                                  unsigned(b / (size_t(grid.x) * grid.y)) };
+            builtins.threadIdx = { unsigned(t % block.x),
+                                   unsigned(t / block.x % block.y),
+                                   unsigned(t / (size_t(block.x) * block.y)) };
+            kernel(args...);
+        };
+
+        parallelFor(numThreads,
+                    [](void* data, size_t index) { (*(decltype(runThread)*)data)(index); },
+                    &runThread);
+    }
+}
+
+// Kernel threads run independently of each other (see above)
+inline void __syncthreads()
+{
+    fprintf(stderr, "fakeOwl: __syncthreads() is not supported in kernels\n");
+    abort();
+}
 
 // ------------------------------------------------------------------
 // CUDA texture functions
