@@ -130,6 +130,12 @@ namespace fake
             accessor.geoms = geoms.empty() ? nullptr : geoms.data();
             accessor.instances = instances.empty() ? nullptr : instances.data();
             accessor.userGeometry = kind == Kind::User;
+
+            accessor.hasAnyHit = false;
+            for (const Geom* g : geoms)
+                accessor.hasAnyHit |= g != nullptr && g->hasAnyHitProg();
+            for (const Instance& inst : instances)
+                accessor.hasAnyHit |= inst.child != nullptr && inst.child->hasAnyHit;
         }
 
         void GroupAccel::buildTriangles(RTCDevice device)
@@ -188,8 +194,9 @@ namespace fake
 
         static const float identity[12] = { 1.f, 0.f, 0.f,  0.f, 1.f, 0.f,  0.f, 0.f, 1.f,  0.f, 0.f, 0.f };
 
-        // Runs the OWL intersection program; like the Visionaray backend,
-        // the hitKind and attributes it reports are not passed on
+        // Runs the OWL intersection program, then any-hit on a reported hit;
+        // like the Visionaray backend, the hitKind and attributes the
+        // intersection program reports are not passed on
         static void userGeomIntersect(const RTCIntersectFunctionNArguments* args)
         {
             if (!args->valid[0])
@@ -197,7 +204,10 @@ namespace fake
 
             const GroupAccel::UserGeomData* data
                     = (const GroupAccel::UserGeomData*)args->geometryUserPtr;
-            const QueryContext* ctx = (const QueryContext*)args->context;
+            QueryContext* ctx = (QueryContext*)args->context;
+
+            if (ctx->terminated)
+                return;
             RTCRayHit* rh = (RTCRayHit*)args->rayhit; // N == 1, rtcIntersect1()
 
             Intersect* intersectProg = data->geom->getIntersectProg(ctx->ray->rayType);
@@ -231,9 +241,32 @@ namespace fake
             callArgs.p0 = *ctx->ray->p0;
             callArgs.p1 = *ctx->ray->p1;
 
-            IntersectionResult* res = callIntersect(intersectProg, data->geom->dataPtr, callArgs);
+            HitAction action = HitAccept;
+            IntersectionResult* res = callIntersect(intersectProg, data->geom->dataPtr, callArgs, &action);
 
             // optixReportIntersection() already checked tmin <= t <= tmax
+            if (res->wasHit && ctx->anyHit)
+            {
+                // The intersection program's result stays valid: any-hit
+                // programs cannot report intersections
+                AnyHit* ahProg = data->geom->Geom::getAnyHitProg(ctx->ray->rayType);
+                if (ahProg != nullptr)
+                {
+                    float hitT = res->hitT;
+                    callArgs.hitKind = 0;
+                    callArgs.rayTmax = hitT;
+                    HitAction ahAction = callAnyHit(ahProg, data->geom->dataPtr, callArgs);
+                    if (ahAction == HitIgnore)
+                        return;
+                    if (ahAction == HitTerminate)
+                        action = HitTerminate;
+                }
+            }
+
+            if (action == HitTerminate
+                    || (res->wasHit && (ctx->ray->rayFlags & OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT)))
+                ctx->terminated = true;
+
             if (res->wasHit)
             {
                 rh->ray.tfar = res->hitT;

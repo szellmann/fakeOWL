@@ -70,6 +70,10 @@ namespace visionaray
 
         float tmax;
 
+        // Set when optixTerminateRay() or OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT
+        // ended the traversal: the hit accepted last is the result
+        bool terminated;
+
         visionaray::mat4x3 objectToWorldTransform;
         visionaray::mat4x3 worldToObjectTransform;
 
@@ -191,8 +195,12 @@ namespace visionaray
         args.p0 = *r.payload->p0;
         args.p1 = *r.payload->p1;
 
+        fake::HitAction action = fake::HitAccept;
         fake::IntersectionResult* res
-                = fake::callIntersect(intersectProg, prim.userGeom->dataPtr, args);
+                = fake::callIntersect(intersectProg, prim.userGeom->dataPtr, args, &action);
+
+        if (action == fake::HitTerminate)
+            r.payload->terminated = true;
 
         HitRecord hr;
         hr.hit = res->wasHit;
@@ -207,9 +215,6 @@ namespace visionaray
             hr.objectRayDirection = r.dir;
             hr.objectToWorldTransform = r.payload->objectToWorldTransform;
             hr.worldToObjectTransform = r.payload->worldToObjectTransform;
-
-            // Update, like OptiX does
-            r.payload->tmax = res->hitT;
         }
         return hr;
     }
@@ -252,6 +257,110 @@ namespace visionaray
         }
     };
 
+    //--- HitIntersector ----------------------------------
+
+    // Wraps the primitive intersection of a geometry BVH traversal:
+    // accepts a hit only if it is closer than the closest hit so far, of
+    // all levels (the traversal passes each primitive the ray as it came
+    // in), and keeps that up to date in the payload. With AnyHit, it also
+    // runs the any-hit program on each candidate hit, and implements
+    // terminating the traversal.
+    template <typename Base, bool AnyHit>
+    struct HitIntersector : basic_intersector<HitIntersector<Base, AnyHit>>
+    {
+        Base base;
+
+        // Indexed by geom_id
+        const fake::Geom* const* geoms = nullptr;
+
+        // Triangles only, see GroupBVH::Reference
+        const vec3* normals = nullptr;
+        const unsigned* normalsOffsets = nullptr;
+
+        // Boxes etc. (binary BVH traversal)
+        using basic_intersector<HitIntersector<Base, AnyHit>>::operator();
+
+        VSNRAY_FUNC auto operator()(const Ray& r, const TrianglePrimitive& tri)
+        {
+            decltype(base(r, tri)) hr;
+            if (r.payload->terminated)
+                return hr;
+
+            hr = base(r, tri);
+            if (hr.hit)
+            {
+                unsigned hitKind = 0;
+                if constexpr (AnyHit)
+                {
+                    vec3 n = normals[normalsOffsets[hr.geom_id] + hr.prim_id];
+                    hitKind = dot(n, -r.dir) >= 0.f ? 0xFE : 0xFF;
+                }
+                hr.hit = accept(r, hr, hitKind);
+            }
+            return hr;
+        }
+
+        VSNRAY_FUNC HitRecord operator()(const Ray& r, const UserGeomPrimitive& prim)
+        {
+            if (r.payload->terminated)
+                return {};
+
+            HitRecord hr = base(r, prim);
+            if (hr.hit)
+                hr.hit = accept(r, hr, 0U);
+            return hr;
+        }
+
+    private:
+        template <typename HR>
+        VSNRAY_FUNC bool accept(const Ray& r, const HR& hr, unsigned hitKind)
+        {
+            Payload* pl = r.payload;
+
+            if (!(hr.t < pl->tmax))
+                return false;
+
+            if constexpr (AnyHit)
+            {
+                const fake::Geom* geom = geoms[hr.geom_id];
+                fake::AnyHit* ahProg = geom->getAnyHitProg(pl->rayType);
+                if (ahProg != nullptr)
+                {
+                    fake::ProgramCallArgs args;
+                    args.primID = hr.prim_id;
+                    args.instID = pl->instID;
+                    args.instIndex = pl->instIndex;
+                    args.sbtGASIndex = hr.geom_id;
+                    args.triangleBarycentricU = hr.u;
+                    args.triangleBarycentricV = hr.v;
+                    args.hitKind = hitKind;
+                    args.objectToWorldTransform = pl->objectToWorldTransform.data();
+                    args.worldToObjectTransform = pl->worldToObjectTransform.data();
+                    args.worldRayOrigin = fake::toVec3f(pl->worldRayOrigin);
+                    args.worldRayDirection = fake::toVec3f(pl->worldRayDirection);
+                    args.objectRayOrigin = fake::toVec3f(r.ori);
+                    args.objectRayDirection = fake::toVec3f(r.dir);
+                    args.rayTmin = r.tmin;
+                    args.rayTmax = hr.t;
+                    args.p0 = *pl->p0;
+                    args.p1 = *pl->p1;
+
+                    fake::HitAction action = fake::callAnyHit(ahProg, geom->dataPtr, args);
+                    if (action == fake::HitIgnore)
+                        return false;
+                    if (action == fake::HitTerminate)
+                        pl->terminated = true;
+                }
+
+                if (pl->rayFlags & OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT)
+                    pl->terminated = true;
+            }
+
+            pl->tmax = hr.t;
+            return true;
+        }
+    };
+
     //--- GroupBVH ----------------------------------------
 
     class GroupBVH : public fake::Accel
@@ -285,11 +394,17 @@ namespace visionaray
 
                 // Indexed by geom_id
                 fake::UserGeom* const* userGeoms = nullptr;
+
+                // Whether any geom has an any-hit program
+                bool hasAnyHit = false;
             } asUserGeomGroup;
 
             struct
             {
                 GeomBVH<TrianglePrimitive>::bvh_ref* accessor = nullptr;
+
+                // Whether any geom has an any-hit program
+                bool hasAnyHit = false;
 
                 // Indexed by geom_id
                 fake::TrianglesGeom* const* trianglesGeoms = nullptr;
@@ -451,48 +566,86 @@ namespace visionaray
         return result;
     }
 
+    // Traverses a geometry BVH with a HitIntersector over the given base
+    // intersector, with or without any-hit
+    template <typename Base, typename BVHRef, typename Setup>
+    static __forceinline__ hit_record<Ray, primitive<unsigned>> traverseGeoms(
+            const Ray& r, const BVHRef& ref, bool anyHit, const Setup& setup)
+    {
+        if (anyHit)
+        {
+            HitIntersector<Base, true> isect;
+            setup(isect);
+            return traverseGeomBVH(r, ref, isect);
+        }
+        else
+        {
+            HitIntersector<Base, false> isect;
+            setup(isect);
+            return traverseGeomBVH(r, ref, isect);
+        }
+    }
+
     static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference& bvh)
     {
+        if (r.payload->terminated)
+            return {};
+
         // Visionaray's traversal of the levels above passes every primitive
         // (here: a group's BVH) the ray as it came in, so start from the
         // closest hit found so far, e.g. in another instance (t is the same
         // in all spaces, instance transforms don't normalize directions)
         r.tmax = min(r.tmax, r.payload->tmax);
 
+        unsigned flags = r.payload->rayFlags;
+        bool anyHitEnabled = !(flags & OPTIX_RAY_FLAG_DISABLE_ANYHIT);
+        bool terminateOnFirstHit = flags & OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT;
+
         if (bvh.asUserGeomGroup.accessor)
         {
-            default_intersector isect;
-            auto hr = traverseGeomBVH(r, *bvh.asUserGeomGroup.accessor, isect);
+            const auto& group = bvh.asUserGeomGroup;
+            bool anyHit = (group.hasAnyHit && anyHitEnabled) || terminateOnFirstHit;
+
+            auto hr = traverseGeoms<default_intersector>(r, *group.accessor, anyHit,
+                [&](auto& isect) {
+                    isect.geoms = (const fake::Geom* const*)group.userGeoms;
+                });
             if (!hr.hit)
                 return {};
 
-            const fake::UserGeom* geom = bvh.asUserGeomGroup.userGeoms[hr.geom_id];
+            const fake::UserGeom* geom = group.userGeoms[hr.geom_id];
             return makeHitRecord(r, hr, geom, OWL_GEOM_USER);
         }
         else if (bvh.asTrianglesGeomGroup.accessor)
         {
             const auto& group = bvh.asTrianglesGeomGroup;
-            unsigned flags = r.payload->rayFlags;
+            bool anyHit = (group.hasAnyHit && anyHitEnabled) || terminateOnFirstHit;
+
+            auto setup = [&](auto& isect) {
+                isect.geoms = (const fake::Geom* const*)group.trianglesGeoms;
+                isect.normals = group.normals;
+                isect.normalsOffsets = group.normalsOffsets;
+            };
 
             hit_record<Ray, primitive<unsigned>> hr;
             if (flags & (OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES | OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES))
             {
-                CullingIntersector isect;
-                isect.cullBack = flags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
-                isect.cullFront = flags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES;
-                hr = traverseGeomBVH(r, *group.accessor, isect);
+                bool cullBack = flags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES;
+                bool cullFront = flags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES;
+                hr = traverseGeoms<CullingIntersector>(r, *group.accessor, anyHit,
+                    [&](auto& isect) {
+                        setup(isect);
+                        isect.base.cullBack = cullBack;
+                        isect.base.cullFront = cullFront;
+                    });
             }
             else
             {
-                default_intersector isect;
-                hr = traverseGeomBVH(r, *group.accessor, isect);
+                hr = traverseGeoms<default_intersector>(r, *group.accessor, anyHit, setup);
             }
 
             if (!hr.hit)
                 return {};
-
-            // Update, like user geometry does (and OptiX)
-            r.payload->tmax = hr.t;
 
             HitRecord result = makeHitRecord(r, hr, group.trianglesGeoms[hr.geom_id], OWL_GEOM_TRIANGLES);
             vec3 n = group.normals[group.normalsOffsets[hr.geom_id] + hr.prim_id];

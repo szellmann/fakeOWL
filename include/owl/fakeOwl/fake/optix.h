@@ -68,6 +68,7 @@ float optixGetRayTmax();
 const void* optixGetSbtDataPointer();
 unsigned optixGetPayload_0();
 unsigned optixGetPayload_1();
+void optixIgnoreIntersection();
 void optixTerminateRay();
 
 void optixTrace(OptixTraversableHandle handle,

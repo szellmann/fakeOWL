@@ -434,7 +434,34 @@ inline unsigned optixGetAttribute_7()
     return fake::threadState().intersectionResult.a7;
 }
 
+namespace fake
+{
+    /* Ends the running any-hit program. Intersection programs only record
+       the action and continue (without the cost of a setjmp per call; they
+       usually end right after optixTerminateRay() anyway). No effect in
+       other program types. */
+    inline void leaveHitProgram(HitAction action)
+    {
+        ThreadState& ts = threadState();
+        ProgramType type = currentProgramState().type;
+        if (type == PtIntersect)
+        {
+            ts.hitAction = action;
+            return;
+        }
+        if (type != PtAnyHit || ts.hitJumpBuffer == nullptr)
+            return;
+        ts.hitAction = action;
+        FAKE_LONGJMP(*(jmp_buf*)ts.hitJumpBuffer, 1);
+    }
+}
+
+inline void optixIgnoreIntersection()
+{
+    fake::leaveHitProgram(fake::HitIgnore);
+}
+
 inline void optixTerminateRay()
 {
-    /* TODO */
+    fake::leaveHitProgram(fake::HitTerminate);
 }

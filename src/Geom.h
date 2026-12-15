@@ -41,6 +41,9 @@ namespace fake
         AnyHit* getAnyHitProg(int rayType) const;
         ClosestHit* getClosestHitProg(int rayType) const;
 
+        // Whether there is an any-hit program for any ray type
+        bool hasAnyHitProg() const;
+
     protected:
         std::size_t primCount = 0;
 

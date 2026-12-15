@@ -389,12 +389,16 @@ namespace visionaray
             reference.bounds = asUserGeomGroup.data->node(0).get_bounds();
             reference.asUserGeomGroup.accessor = &asUserGeomGroup.accessor;
             reference.asUserGeomGroup.userGeoms = asUserGeomGroup.userGeoms;
+            for (std::size_t i = 0; i < asUserGeomGroup.numUserGeoms; ++i)
+                reference.asUserGeomGroup.hasAnyHit |= asUserGeomGroup.userGeoms[i]->hasAnyHitProg();
         }
         if (asTrianglesGeomGroup.data != nullptr)
         {
             reference.bounds = asTrianglesGeomGroup.data->node(0).get_bounds();
             reference.asTrianglesGeomGroup.accessor = &asTrianglesGeomGroup.accessor;
             reference.asTrianglesGeomGroup.trianglesGeoms = asTrianglesGeomGroup.trianglesGeoms;
+            for (std::size_t i = 0; i < asTrianglesGeomGroup.numTrianglesGeoms; ++i)
+                reference.asTrianglesGeomGroup.hasAnyHit |= asTrianglesGeomGroup.trianglesGeoms[i]->hasAnyHitProg();
             reference.asTrianglesGeomGroup.normals = asTrianglesGeomGroup.normals.data();
             reference.asTrianglesGeomGroup.normalsOffsets = asTrianglesGeomGroup.normalsOffsets.data();
         }

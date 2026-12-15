@@ -20,26 +20,6 @@ namespace fake
 {
     namespace embree
     {
-        // Implements OPTIX_RAY_FLAG_CULL_{BACK,FRONT}_FACING_TRIANGLES.
-        // Like the Visionaray backend, front-facing means the ray hits the
-        // side cross(v1-v0, v2-v0) points to; Embree's Ng has that same
-        // orientation.
-        inline void cullFilter(const RTCFilterFunctionNArguments* args)
-        {
-            const QueryContext* ctx = (const QueryContext*)args->context;
-
-            float ndotv = -(RTCHitN_Ng_x(args->hit, args->N, 0) * RTCRayN_dir_x(args->ray, args->N, 0)
-                          + RTCHitN_Ng_y(args->hit, args->N, 0) * RTCRayN_dir_y(args->ray, args->N, 0)
-                          + RTCHitN_Ng_z(args->hit, args->N, 0) * RTCRayN_dir_z(args->ray, args->N, 0));
-
-            unsigned rayFlags = ctx->ray->rayFlags;
-            bool cull = (rayFlags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES) && ndotv < 0.f;
-            cull     |= (rayFlags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) && ndotv >= 0.f;
-
-            if (cull)
-                args->valid[0] = 0;
-        }
-
         // Applies a 3x4 column-major transform
         inline owl::vec3f transformPoint(const float* m, const owl::vec3f& p)
         {
@@ -53,6 +33,127 @@ namespace fake
             return { m[0] * v.x + m[3] * v.y + m[6] * v.z,
                      m[1] * v.x + m[4] * v.y + m[7] * v.z,
                      m[2] * v.x + m[5] * v.y + m[8] * v.z };
+        }
+
+        // Fills in the geom, instance and object space ray of a hit;
+        // returns whether the geom is user geometry
+        inline bool resolveHit(const GroupAccel::Reference& accel, const TraceRay& ray,
+                               unsigned geomID, unsigned embreeInstID, TraceHit& hit)
+        {
+            hit.sbtGASIndex = geomID;
+
+            if (accel.instances != nullptr)
+            {
+                const GroupAccel::Instance& inst = accel.instances[embreeInstID];
+                hit.geom = inst.child->geoms[geomID];
+                hit.instID = inst.instID;
+                hit.instIndex = embreeInstID;
+                hit.objectRayOrigin = transformPoint(inst.worldToObjectTransform, ray.origin);
+                hit.objectRayDirection = transformVector(inst.worldToObjectTransform, ray.direction);
+                return inst.child->userGeometry;
+            }
+
+            hit.geom = accel.geoms[geomID];
+            hit.instID = ~0U; // not instanced
+            hit.instIndex = 0;
+            hit.objectRayOrigin = ray.origin;
+            hit.objectRayDirection = ray.direction;
+            return accel.userGeometry;
+        }
+
+        // Like the Visionaray backend, front-facing means the ray hits the
+        // side cross(v1-v0, v2-v0) points to; Embree's Ng has that same
+        // orientation, and is in object space, also for instanced hits
+        inline unsigned triangleHitKind(float ngx, float ngy, float ngz, const owl::vec3f& objectRayDirection)
+        {
+            float ndotv = -(ngx * objectRayDirection.x + ngy * objectRayDirection.y + ngz * objectRayDirection.z);
+            return ndotv >= 0.f ? 0xFE : 0xFF;
+        }
+
+        inline ProgramCallArgs makeHitArgs(const TraceRay& ray, const TraceHit& hit)
+        {
+            ProgramCallArgs args;
+            args.primID = hit.primID;
+            args.instID = hit.instID;
+            args.instIndex = hit.instIndex;
+            args.sbtGASIndex = hit.sbtGASIndex;
+            args.triangleBarycentricU = hit.triangleBarycentricU;
+            args.triangleBarycentricV = hit.triangleBarycentricV;
+            args.hitKind = hit.hitKind;
+            args.objectToWorldTransform = hit.objectToWorldTransform;
+            args.worldToObjectTransform = hit.worldToObjectTransform;
+            args.worldRayOrigin = ray.origin;
+            args.worldRayDirection = ray.direction;
+            args.objectRayOrigin = hit.objectRayOrigin;
+            args.objectRayDirection = hit.objectRayDirection;
+            args.rayTmin = ray.tmin;
+            args.rayTmax = hit.t;
+            args.p0 = *ray.p0;
+            args.p1 = *ray.p1;
+            return args;
+        }
+
+        // Called on each candidate triangle hit (user geometry runs any-hit
+        // in its intersect callback): implements the culling ray flags,
+        // any-hit, and terminating the traversal
+        inline void hitFilter(const RTCFilterFunctionNArguments* args)
+        {
+            QueryContext* ctx = (QueryContext*)args->context;
+            const TraceRay& ray = *ctx->ray;
+
+            if (ctx->terminated)
+            {
+                args->valid[0] = 0;
+                return;
+            }
+
+            TraceHit hit;
+            resolveHit(*ctx->accel, ray,
+                       RTCHitN_geomID(args->hit, args->N, 0),
+                       RTCHitN_instID(args->hit, args->N, 0, 0),
+                       hit);
+
+            hit.hitKind = triangleHitKind(RTCHitN_Ng_x(args->hit, args->N, 0),
+                                          RTCHitN_Ng_y(args->hit, args->N, 0),
+                                          RTCHitN_Ng_z(args->hit, args->N, 0),
+                                          hit.objectRayDirection);
+
+            if (((ray.rayFlags & OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES) && hit.hitKind == 0xFF)
+             || ((ray.rayFlags & OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES) && hit.hitKind == 0xFE))
+            {
+                args->valid[0] = 0;
+                return;
+            }
+
+            if (ctx->anyHit)
+            {
+                AnyHit* ahProg = hit.geom->getAnyHitProg(ray.rayType);
+                if (ahProg != nullptr)
+                {
+                    // Like closest-hit, any-hit gets identity transforms
+                    for (int i = 0; i < 12; ++i)
+                    {
+                        hit.objectToWorldTransform[i] = (i % 4 == 0) ? 1.f : 0.f;
+                        hit.worldToObjectTransform[i] = (i % 4 == 0) ? 1.f : 0.f;
+                    }
+                    hit.t = RTCRayN_tfar(args->ray, args->N, 0); // the candidate's distance
+                    hit.primID = RTCHitN_primID(args->hit, args->N, 0);
+                    hit.triangleBarycentricU = RTCHitN_u(args->hit, args->N, 0);
+                    hit.triangleBarycentricV = RTCHitN_v(args->hit, args->N, 0);
+
+                    HitAction action = callAnyHit(ahProg, hit.geom->dataPtr, makeHitArgs(ray, hit));
+                    if (action == HitIgnore)
+                    {
+                        args->valid[0] = 0;
+                        return;
+                    }
+                    if (action == HitTerminate)
+                        ctx->terminated = true;
+                }
+            }
+
+            if (ray.rayFlags & OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT)
+                ctx->terminated = true;
         }
     } // embree
 
@@ -101,10 +202,14 @@ namespace fake
         rtcInitIntersectArguments(&args);
         args.context = &ctx.context;
 
-        if (ray.rayFlags & (OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES | OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES))
+        ctx.anyHit = accel.hasAnyHit && !(ray.rayFlags & OPTIX_RAY_FLAG_DISABLE_ANYHIT);
+
+        if (ctx.anyHit || (ray.rayFlags & (OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES
+                                          | OPTIX_RAY_FLAG_CULL_FRONT_FACING_TRIANGLES
+                                          | OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT)))
         {
             args.flags = RTC_RAY_QUERY_FLAG_INVOKE_ARGUMENT_FILTER;
-            args.filter = embree::cullFilter;
+            args.filter = embree::hitFilter;
         }
 
         rtcIntersect1(accel.scene, &rh, &args);
@@ -112,67 +217,16 @@ namespace fake
         if (rh.hit.geomID == RTC_INVALID_GEOMETRY_ID)
             return;
 
-        bool userGeometry = accel.userGeometry;
-
-        if (accel.instances != nullptr)
-        {
-            const embree::GroupAccel::Instance& inst = accel.instances[rh.hit.instID[0]];
-            userGeometry = inst.child->userGeometry;
-            hit.geom = inst.child->geoms[rh.hit.geomID];
-            hit.instID = inst.instID;
-            hit.instIndex = rh.hit.instID[0];
-            hit.objectRayOrigin = embree::transformPoint(inst.worldToObjectTransform, ray.origin);
-            hit.objectRayDirection = embree::transformVector(inst.worldToObjectTransform, ray.direction);
-        }
-        else
-        {
-            hit.geom = accel.geoms[rh.hit.geomID];
-            hit.instID = ~0U; // not instanced
-        }
-
-        // Ng is in object space, also for instanced hits
-        float ndotv = -(rh.hit.Ng_x * hit.objectRayDirection.x
-                      + rh.hit.Ng_y * hit.objectRayDirection.y
-                      + rh.hit.Ng_z * hit.objectRayDirection.z);
+        bool userGeometry = embree::resolveHit(accel, ray, rh.hit.geomID, rh.hit.instID[0], hit);
 
         hit.hit = true;
         hit.t = rh.ray.tfar;
         hit.primID = rh.hit.primID;
-        hit.sbtGASIndex = rh.hit.geomID;
         hit.triangleBarycentricU = rh.hit.u;
         hit.triangleBarycentricV = rh.hit.v;
         // Like the Visionaray backend: user geometry hits report hitKind 0
-        hit.hitKind = userGeometry ? 0U : (ndotv >= 0.f ? 0xFE : 0xFF);
-
-        // Like the Visionaray backend: any-hit runs once, on the closest
-        // hit, and its outcome (ignore/terminate) is not evaluated
-        if (!(ray.rayFlags & OPTIX_RAY_FLAG_DISABLE_ANYHIT))
-        {
-            AnyHit* ahProg = hit.geom->getAnyHitProg(ray.rayType);
-            if (ahProg != nullptr)
-            {
-                ProgramCallArgs ahArgs;
-                ahArgs.primID = hit.primID;
-                ahArgs.instID = hit.instID;
-                ahArgs.instIndex = hit.instIndex;
-                ahArgs.sbtGASIndex = hit.sbtGASIndex;
-                ahArgs.triangleBarycentricU = hit.triangleBarycentricU;
-                ahArgs.triangleBarycentricV = hit.triangleBarycentricV;
-                ahArgs.hitKind = hit.hitKind;
-                ahArgs.objectToWorldTransform = hit.objectToWorldTransform;
-                ahArgs.worldToObjectTransform = hit.worldToObjectTransform;
-                ahArgs.worldRayOrigin = ray.origin;
-                ahArgs.worldRayDirection = ray.direction;
-                ahArgs.objectRayOrigin = hit.objectRayOrigin;
-                ahArgs.objectRayDirection = hit.objectRayDirection;
-                ahArgs.rayTmin = ray.tmin;
-                ahArgs.rayTmax = hit.t;
-                ahArgs.p0 = *ray.p0;
-                ahArgs.p1 = *ray.p1;
-
-                callAnyHit(ahProg, hit.geom->dataPtr, ahArgs);
-            }
-        }
+        hit.hitKind = userGeometry ? 0U : embree::triangleHitKind(rh.hit.Ng_x, rh.hit.Ng_y, rh.hit.Ng_z,
+                                                                  hit.objectRayDirection);
     }
 
 } // fake

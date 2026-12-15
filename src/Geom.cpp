@@ -36,6 +36,16 @@ namespace fake
         return primCount;
     }
 
+    bool Geom::hasAnyHitProg() const
+    {
+        for (AnyHit* ah : anyHit)
+        {
+            if (ah != nullptr)
+                return true;
+        }
+        return false;
+    }
+
     AnyHit* Geom::getAnyHitProg(int rayType) const
     {
         if (rayType >= anyHit.size())

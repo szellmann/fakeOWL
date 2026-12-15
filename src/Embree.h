@@ -43,6 +43,9 @@ namespace fake
 
                 // Geometry groups: whether the geoms are user geometry
                 bool userGeometry = false;
+
+                // Whether any geom (of an instance) has an any-hit program
+                bool hasAnyHit = false;
             };
 
             struct Instance
@@ -120,6 +123,14 @@ namespace fake
 
             // The accel traced against, to map Embree instance IDs
             const GroupAccel::Reference* accel = nullptr;
+
+            // Whether to run any-hit programs on candidate hits
+            bool anyHit = false;
+
+            // Set when optixTerminateRay() or OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT
+            // ended the traversal: the hit accepted last is the result, all
+            // candidates found after it are rejected
+            bool terminated = false;
         };
     } // embree
 } // fake

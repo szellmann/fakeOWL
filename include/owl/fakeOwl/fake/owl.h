@@ -4,6 +4,16 @@
 #pragma once
 
 #include <cstdint>
+#include <setjmp.h>
+
+// Non-local jumps that do not save and restore the signal mask
+#ifdef _WIN32
+#define FAKE_SETJMP(buf) setjmp(buf)
+#define FAKE_LONGJMP(buf, val) longjmp(buf, val)
+#else
+#define FAKE_SETJMP(buf) _setjmp(buf)
+#define FAKE_LONGJMP(buf, val) _longjmp(buf, val)
+#endif
 
 namespace fake
 {
@@ -57,6 +67,15 @@ namespace fake
         unsigned a7;
     } IntersectionResult;
 
+    /* What an any-hit or intersection program asked for, by calling
+       optixIgnoreIntersection() or optixTerminateRay() */
+    typedef enum
+    {
+        HitAccept,
+        HitIgnore,
+        HitTerminate,
+    } HitAction;
+
     /* Per-thread state shared by the host and the device programs. It is
        owned by libowl (one per thread, for all modules); the host pushes
        and pops program states, device programs read the top of the stack. */
@@ -67,6 +86,11 @@ namespace fake
         unsigned stackPtr;
         IntersectionResult intersectionResult;
         ProgramState programStates[128];
+        /* Set while an any-hit program runs: the jmp_buf
+           optixIgnoreIntersection() and optixTerminateRay() return to.
+           hitAction is what an any-hit or intersection program asked for. */
+        void* hitJumpBuffer;
+        HitAction hitAction;
     } ThreadState;
 
 #ifdef _WIN32

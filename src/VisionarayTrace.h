@@ -11,59 +11,6 @@
 #include "ProgramCalls.h"
 #include "Trace.h"
 
-namespace visionaray
-{
-    //--- Any-hit -----------------------------------------
-
-    struct AnyHitIntersector : basic_intersector<AnyHitIntersector>
-    {
-        template<typename Prim, typename ...Args>
-        VSNRAY_FUNC auto operator()(Ray r, const Prim &prim, Args&&... args)
-            -> decltype(visionaray::intersect(r, prim, std::forward<Args>(args)...))
-        {
-            auto hr = intersect(r, prim, std::forward<Args>(args)...);
-
-            if (!hr.hit)
-                return hr;
-
-            fake::Geom* geom = (fake::Geom*)hr.geom;
-            if (geom == nullptr)
-                return hr;
-
-            fake::AnyHit* ahProg = geom->getAnyHitProg(r.payload->rayType);
-            if (ahProg == nullptr)
-                return hr;
-
-            fake::ProgramCallArgs ahArgs;
-            ahArgs.primID = hr.prim_id;
-            ahArgs.instID = hr.instID;
-            ahArgs.instIndex = hr.instIndex;
-            ahArgs.sbtGASIndex = hr.geom_id;
-            ahArgs.triangleBarycentricU = hr.u;
-            ahArgs.triangleBarycentricV = hr.v;
-            ahArgs.hitKind = hr.hitKind;
-            ahArgs.objectToWorldTransform = r.payload->objectToWorldTransform.data();
-            ahArgs.worldToObjectTransform = r.payload->worldToObjectTransform.data();
-            ahArgs.worldRayOrigin = rayOrigin;
-            ahArgs.worldRayDirection = rayDirection;
-            ahArgs.objectRayOrigin = fake::toVec3f(hr.objectRayOrigin);
-            ahArgs.objectRayDirection = fake::toVec3f(hr.objectRayDirection);
-            ahArgs.rayTmin = tmin;
-            ahArgs.rayTmax = hr.t;
-            ahArgs.p0 = *r.payload->p0;
-            ahArgs.p1 = *r.payload->p1;
-
-            fake::callAnyHit(ahProg, geom->dataPtr, ahArgs);
-            return hr;
-        }
-
-        owl::vec3f rayOrigin, rayDirection;
-        float tmin, tmax;
-    };
-
-} // visionaray
-
-
 namespace fake
 {
     // Force-inlined into optixTrace(): as a separate function this cost
@@ -88,6 +35,7 @@ namespace fake
         pl.visibilityMask = ray.visibilityMask;
         pl.rayFlags = ray.rayFlags;
         pl.tmax = ray.tmax; // that's the tmax that's always updated as in OptiX
+        pl.terminated = false;
         pl.worldToObjectTransform = { mat3::identity(), vec3(0.f) };
         pl.objectToWorldTransform = { mat3::identity(), vec3(0.f) };
         pl.worldRayOrigin = vec3(ray.origin.x, ray.origin.y, ray.origin.z);
@@ -99,19 +47,8 @@ namespace fake
 
         GroupBVH::Reference bvh = *(GroupBVH::Reference*)traversable.accessor;
 
-        if (ray.rayFlags & OPTIX_RAY_FLAG_DISABLE_ANYHIT)
-        {
-            hr = intersect(r, bvh);
-        }
-        else
-        {
-            AnyHitIntersector intersector;
-            intersector.rayOrigin = ray.origin;
-            intersector.rayDirection = ray.direction;
-            intersector.tmin = ray.tmin;
-            intersector.tmax = ray.tmax;
-            hr = intersector(r, bvh);
-        }
+        // Any-hit runs during traversal, see HitIntersector
+        hr = intersect(r, bvh);
 
         hit.hit = hr.hit;
         hit.t = hr.t;

@@ -124,10 +124,40 @@ namespace fake
 
     //--- Program calls -----------------------------------
 
-    // Runs a user geometry's intersection program and returns its result
+    namespace detail
+    {
+        // Runs an any-hit program, which may end early with
+        // optixIgnoreIntersection() or optixTerminateRay(). Not
+        // inlined: the frame that calls setjmp must stay alive until the
+        // program has returned or jumped back.
+#ifdef _MSC_VER
+        __declspec(noinline)
+#else
+        __attribute__((noinline))
+#endif
+        inline HitAction runHitProgram(void (*entryPoint)())
+        {
+            ThreadState& ts = threadState();
+
+            void* prevJumpBuffer = ts.hitJumpBuffer;
+            jmp_buf jumpBuffer;
+            ts.hitJumpBuffer = &jumpBuffer;
+            ts.hitAction = HitAccept;
+
+            if (FAKE_SETJMP(jumpBuffer) == 0)
+                entryPoint();
+
+            ts.hitJumpBuffer = prevJumpBuffer;
+            return ts.hitAction;
+        }
+    } // detail
+
+    // Runs a user geometry's intersection program and returns its result;
+    // action tells whether the program called optixTerminateRay()
     inline IntersectionResult* callIntersect(const Intersect* prog,
                                              void* sbtPointer,
-                                             const ProgramCallArgs& args)
+                                             const ProgramCallArgs& args,
+                                             HitAction* action = nullptr)
     {
         void (*entryPoint)();
         entryPoint = (void (*)())prog->entryPointSym;
@@ -142,18 +172,23 @@ namespace fake
         detail::setRayState(state, args);
         state->sbtPointer = sbtPointer;
 
+        ts.hitAction = HitAccept;
         entryPoint();
+        if (action != nullptr)
+            *action = ts.hitAction;
 
         detail::popProgramState(ts);
         return &ts.intersectionResult;
     }
 
-    inline void callAnyHit(const AnyHit* prog,
-                           void* sbtPointer,
-                           const ProgramCallArgs& args)
+    // Runs an any-hit program on a candidate hit; returns whether to accept
+    // the hit, ignore it, or accept it and end the traversal
+    inline HitAction callAnyHit(const AnyHit* prog,
+                                void* sbtPointer,
+                                const ProgramCallArgs& args)
     {
         if (!prog->entryPointSym)
-            return;
+            return HitAccept;
 
         void (*entryPoint)();
         entryPoint = (void (*)())prog->entryPointSym;
@@ -166,9 +201,10 @@ namespace fake
         detail::setRayState(state, args);
         state->sbtPointer = sbtPointer;
 
-        entryPoint();
+        HitAction action = detail::runHitProgram(entryPoint);
 
         detail::popProgramState(ts);
+        return action;
     }
 
     inline void callClosestHit(const ClosestHit* prog,
