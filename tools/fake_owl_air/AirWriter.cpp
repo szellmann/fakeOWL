@@ -340,6 +340,42 @@ namespace air
                 declarations[name] = s;
             }
 
+            // llvm.vector.reduce.{add,mul,and,or,xor} on integer vectors,
+            // as a chain of scalar operations
+            bool vectorReduce(const IntrinsicInst& ii, const std::string& v)
+            {
+                const char* op = nullptr;
+                switch (ii.getIntrinsicID())
+                {
+                case Intrinsic::vector_reduce_add: op = "add"; break;
+                case Intrinsic::vector_reduce_mul: op = "mul"; break;
+                case Intrinsic::vector_reduce_and: op = "and"; break;
+                case Intrinsic::vector_reduce_or:  op = "or"; break;
+                case Intrinsic::vector_reduce_xor: op = "xor"; break;
+                default: return false;
+                }
+                const Value* vec = ii.getArgOperand(0);
+                auto* vt = dyn_cast<FixedVectorType>(vec->getType());
+                if (!vt || !vt->getElementType()->isIntegerTy())
+                    return false;
+                std::string et = type(vt->getElementType());
+                std::string acc;
+                for (unsigned i = 0; i < vt->getNumElements(); ++i)
+                {
+                    bool last = i + 1 == vt->getNumElements();
+                    std::string e = last && i == 0 ? v : temp();
+                    line(e + " = extractelement " + typed(vec) + ", i32 " + std::to_string(i));
+                    if (i > 0)
+                    {
+                        std::string r = last ? v : temp();
+                        line(r + " = " + op + " " + et + " " + acc + ", " + e);
+                        e = r;
+                    }
+                    acc = e;
+                }
+                return true;
+            }
+
             void call(const CallInst& ci, const std::string& v)
             {
                 const Function* callee = ci.getCalledFunction();
@@ -385,6 +421,20 @@ namespace air
                             numArgs = m.args;
                             mapped = pure = true;
                         }
+                    // llvm.tan, llvm.atan, llvm.atan2, ... (LLVM 19 and newer
+                    // make intrinsics of libm functions; matched by name, as
+                    // older LLVMs have no Intrinsic IDs for them)
+                    if (!mapped && !suffix.empty())
+                        for (const char* f : libmFunctions)
+                            if (name == std::string("llvm.") + f + "." + suffix)
+                            {
+                                bool fast = std::string(f) != "fmod" && ci.getFastMathFlags().approxFunc();
+                                name = std::string("air.") + (fast ? "fast_" : "") + f + "." + suffix;
+                                mapped = pure = true;
+                                break;
+                            }
+                    if (vectorReduce(*ii, v))
+                        return;
                     if (id == Intrinsic::memcpy || id == Intrinsic::memmove || id == Intrinsic::memset)
                     {
                         const char* op = id == Intrinsic::memcpy ? "memcpy" : id == Intrinsic::memmove ? "memmove" : "memset";
