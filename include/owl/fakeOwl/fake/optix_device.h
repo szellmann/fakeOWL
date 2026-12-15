@@ -3,6 +3,11 @@
 
 #pragma once
 
+#ifdef FAKE_OWL_DEVICE_IR
+// device code compiled to IR for a GPU backend
+#include "optix_device_ir.h"
+#else
+
 #include <string.h>
 #include <stdexcept>
 
@@ -465,3 +470,5 @@ inline void optixTerminateRay()
 {
     fake::leaveHitProgram(fake::HitTerminate);
 }
+
+#endif // FAKE_OWL_DEVICE_IR

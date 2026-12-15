@@ -1,0 +1,70 @@
+// Copyright 2026 Stefan Zellmann
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <map>
+#include <string>
+#include <vector>
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/IR/Module.h>
+#include <llvm/Support/raw_ostream.h>
+
+namespace air
+{
+    // Metal's address spaces, as AIR numbers them
+    enum Space : unsigned
+    {
+        SpaceThread = 0,
+        SpaceDevice = 1,
+        SpaceConstant = 2,
+        SpaceThreadgroup = 3,
+        SpaceUnknown = ~0u,
+    };
+
+    const char* spaceName(unsigned space);
+
+    // A function to keep (not inline) and convert, with the address spaces
+    // of its pointer parameters (SpaceDevice where not given)
+    struct Entry
+    {
+        std::string name;
+        std::vector<unsigned> paramSpaces;
+    };
+
+    struct Options
+    {
+        std::vector<Entry> entries;
+        // OptiX programs: every entry gets a first parameter, a thread
+        // pointer to the runtime's per-thread state, which every call to a
+        // runtime function (named <runtimePrefix>...) gets as first argument
+        bool passState = false;
+        std::string runtimePrefix = "fakeOwl";
+    };
+
+    // The OptiX programs defined in the module (__raygen__..., etc.)
+    std::vector<Entry> optixPrograms(const llvm::Module& module);
+
+    // Errors are collected, not thrown: the tool reports all of them
+    struct Diagnostics
+    {
+        std::vector<std::string> errors;
+        void error(const std::string& msg) { errors.push_back(msg); }
+        bool ok() const { return errors.empty(); }
+    };
+
+    // Inlines everything into the entries, expands constant expressions
+    // used by instructions, drops what AIR does not need
+    void prepare(llvm::Module& module, const Options& options, Diagnostics& diag);
+
+    // The Metal address space of every pointer value in the entries
+    using SpaceMap = llvm::DenseMap<const llvm::Value*, unsigned>;
+    SpaceMap inferAddressSpaces(llvm::Module& module, const Options& options, Diagnostics& diag);
+
+    // Writes the module as AIR text with typed pointers: pointer values are
+    // i8 pointers in their address space, cast to the pointee type a use
+    // needs (as LLVM did before opaque pointers)
+    void writeAir(llvm::Module& module, const SpaceMap& spaces, const Options& options,
+                  llvm::raw_ostream& out, Diagnostics& diag);
+} // air

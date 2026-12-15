@@ -1,0 +1,651 @@
+// Copyright 2026 Stefan Zellmann
+// SPDX-License-Identifier: Apache-2.0
+
+// Prints a prepared module as AIR text in the typed-pointer syntax that
+// Apple's metal compiler reads, independently of the LLVM version the
+// module comes from. Every pointer value is an i8 pointer in its Metal
+// address space; loads, stores and GEPs cast it to the type they access.
+
+#include <cinttypes>
+#include <cstdio>
+#include <set>
+
+#include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/StringExtras.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
+
+#include "Air.h"
+
+using namespace llvm;
+
+namespace air
+{
+    namespace
+    {
+        std::string quoted(StringRef name)
+        {
+            std::string s = "\"";
+            for (char c : name)
+            {
+                if (c == '"' || c == '\\' || !isPrint(c))
+                {
+                    char buf[4];
+                    snprintf(buf, sizeof(buf), "\\%02X", (unsigned char)c);
+                    s += buf;
+                }
+                else
+                    s += c;
+            }
+            return s + "\"";
+        }
+
+        std::string ptrType(unsigned space, const std::string& pointee = "i8")
+        {
+            if (space == SpaceThread)
+                return pointee + "*";
+            return pointee + " addrspace(" + std::to_string(space) + ")*";
+        }
+
+        // Names AIR gives what LLVM's intrinsics do
+        struct MathIntrinsic
+        {
+            Intrinsic::ID id;
+            const char* air;
+            bool hasFast;   // air.fast_<op> exists
+            unsigned args;  // arguments AIR takes (LLVM's may have extra flags)
+        };
+
+        const MathIntrinsic mathIntrinsics[] = {
+            { Intrinsic::sin, "sin", true, 1 },       { Intrinsic::cos, "cos", true, 1 },
+            { Intrinsic::sqrt, "sqrt", true, 1 },     { Intrinsic::exp, "exp", true, 1 },
+            { Intrinsic::exp2, "exp2", true, 1 },     { Intrinsic::log, "log", true, 1 },
+            { Intrinsic::log2, "log2", true, 1 },     { Intrinsic::log10, "log10", true, 1 },
+            { Intrinsic::pow, "pow", true, 2 },       { Intrinsic::fabs, "fabs", true, 1 },
+            { Intrinsic::floor, "floor", true, 1 },   { Intrinsic::ceil, "ceil", true, 1 },
+            { Intrinsic::trunc, "trunc", true, 1 },   { Intrinsic::round, "round", true, 1 },
+            { Intrinsic::rint, "rint", true, 1 },     { Intrinsic::nearbyint, "rint", true, 1 },
+            { Intrinsic::minnum, "fmin", true, 2 },   { Intrinsic::maxnum, "fmax", true, 2 },
+            { Intrinsic::fma, "fma", false, 3 },      { Intrinsic::fmuladd, "fma", false, 3 },
+        };
+
+        struct IntIntrinsic
+        {
+            Intrinsic::ID id;
+            const char* air;
+            const char* sign; // "s.", "u." or ""
+            unsigned args;
+        };
+
+        const IntIntrinsic intIntrinsics[] = {
+            { Intrinsic::smin, "min", "s.", 2 },  { Intrinsic::smax, "max", "s.", 2 },
+            { Intrinsic::umin, "min", "u.", 2 },  { Intrinsic::umax, "max", "u.", 2 },
+            { Intrinsic::abs, "abs", "s.", 1 },   { Intrinsic::ctpop, "popcount", "", 1 },
+            { Intrinsic::ctlz, "clz", "", 1 },    { Intrinsic::cttz, "ctz", "", 1 },
+        };
+
+        // AIR's type suffix: f32, v3f32, i32, v2i32, ...
+        std::string typeSuffix(Type* t)
+        {
+            std::string prefix;
+            if (auto* vt = dyn_cast<FixedVectorType>(t))
+            {
+                prefix = "v" + std::to_string(vt->getNumElements());
+                t = vt->getElementType();
+            }
+            if (t->isFloatTy()) return prefix + "f32";
+            if (t->isHalfTy()) return prefix + "f16";
+            if (t->isDoubleTy()) return prefix + "f64";
+            if (t->isIntegerTy()) return prefix + "i" + std::to_string(t->getIntegerBitWidth());
+            return "";
+        }
+
+        struct Writer
+        {
+            Module& module;
+            const SpaceMap& spaces;
+            const Options& options;
+            Diagnostics& diag;
+
+            std::map<const Value*, std::string> names;
+            unsigned nextTemp = 0;
+            std::string body;          // the current function's instructions
+            std::map<std::string, std::string> declarations;  // name -> declare line
+
+            Writer(Module& m, const SpaceMap& s, const Options& o, Diagnostics& d)
+                : module(m), spaces(s), options(o), diag(d) {}
+
+            bool isRuntime(StringRef name) const
+            {
+                return options.passState && name.find(options.runtimePrefix) == 0;
+            }
+
+            unsigned spaceOf(const Value* v, unsigned fallback = SpaceDevice) const
+            {
+                if (auto* g = dyn_cast<GlobalVariable>(v))
+                    return g->isConstant() ? SpaceConstant : SpaceDevice;
+                auto it = spaces.find(v);
+                return it == spaces.end() ? fallback : it->second;
+            }
+
+            // A type; pointers in it are device pointers, except a top-level
+            // pointer, which is in topSpace
+            std::string type(Type* t, unsigned topSpace = SpaceDevice)
+            {
+                if (t->isPointerTy()) return ptrType(topSpace);
+                if (t->isVoidTy()) return "void";
+                if (t->isHalfTy()) return "half";
+                if (t->isFloatTy()) return "float";
+                if (t->isDoubleTy()) return "double";
+                if (t->isLabelTy()) return "label";
+                if (t->isIntegerTy()) return "i" + std::to_string(t->getIntegerBitWidth());
+                if (auto* vt = dyn_cast<FixedVectorType>(t))
+                    return "<" + std::to_string(vt->getNumElements()) + " x " + type(vt->getElementType()) + ">";
+                if (auto* at = dyn_cast<ArrayType>(t))
+                    return "[" + std::to_string(at->getNumElements()) + " x " + type(at->getElementType()) + "]";
+                if (auto* st = dyn_cast<StructType>(t))
+                {
+                    if (st->hasName())
+                        return "%" + quoted(st->getName());
+                    std::string s = st->isPacked() ? "<{ " : "{ ";
+                    for (unsigned i = 0; i < st->getNumElements(); ++i)
+                        s += (i ? ", " : "") + type(st->getElementType(i));
+                    return s + (st->isPacked() ? " }>" : " }");
+                }
+                std::string text;
+                raw_string_ostream os(text);
+                t->print(os);
+                diag.error("unsupported type " + os.str());
+                return "void";
+            }
+
+            std::string temp() { return "%t" + std::to_string(nextTemp++); }
+
+            void line(const std::string& s) { body += "  " + s + "\n"; }
+
+            std::string constant(const Constant* c, unsigned ptrSpace = SpaceDevice)
+            {
+                if (auto* ci = dyn_cast<ConstantInt>(c))
+                {
+                    if (ci->getType()->isIntegerTy(1))
+                        return ci->isZero() ? "false" : "true";
+                    return toString(ci->getValue(), 10, true);
+                }
+                if (auto* cf = dyn_cast<ConstantFP>(c))
+                {
+                    APFloat v = cf->getValueAPF();
+                    char buf[32];
+                    if (cf->getType()->isHalfTy())
+                    {
+                        snprintf(buf, sizeof(buf), "0xH%04" PRIX64, v.bitcastToAPInt().getZExtValue());
+                        return buf;
+                    }
+                    bool lost;
+                    v.convert(APFloat::IEEEdouble(), APFloat::rmNearestTiesToEven, &lost);
+                    snprintf(buf, sizeof(buf), "0x%016" PRIX64, v.bitcastToAPInt().getZExtValue());
+                    return buf;
+                }
+                if (isa<ConstantPointerNull>(c)) return "null";
+                if (isa<UndefValue>(c)) return "undef";
+                if (isa<ConstantAggregateZero>(c)) return "zeroinitializer";
+                if (auto* g = dyn_cast<GlobalValue>(c))
+                    return "@" + quoted(g->getName());
+                if (auto* cds = dyn_cast<ConstantDataSequential>(c))
+                {
+                    bool vec = isa<FixedVectorType>(cds->getType());
+                    std::string s = vec ? "<" : "[";
+                    for (unsigned i = 0; i < cds->getNumElements(); ++i)
+                        s += (i ? ", " : "") + type(cds->getElementType()) + " "
+                             + constant(cds->getElementAsConstant(i));
+                    return s + (vec ? ">" : "]");
+                }
+                if (isa<ConstantArray>(c) || isa<ConstantStruct>(c) || isa<ConstantVector>(c))
+                {
+                    std::string open = "[", close = "]";
+                    if (isa<ConstantVector>(c)) { open = "<"; close = ">"; }
+                    if (auto* st = dyn_cast<StructType>(c->getType()))
+                    {
+                        open = st->isPacked() ? "<{ " : "{ ";
+                        close = st->isPacked() ? " }>" : " }";
+                    }
+                    std::string s = open;
+                    for (unsigned i = 0; i < c->getNumOperands(); ++i)
+                    {
+                        const auto* e = cast<Constant>(c->getOperand(i));
+                        s += (i ? ", " : "") + type(e->getType()) + " " + constant(e);
+                    }
+                    return s + close;
+                }
+                std::string text;
+                raw_string_ostream os(text);
+                c->print(os);
+                diag.error("unsupported constant " + os.str());
+                return "undef";
+            }
+
+            // A value as an operand, without its type
+            std::string ref(const Value* v, unsigned ptrSpace = SpaceDevice)
+            {
+                if (auto* c = dyn_cast<Constant>(v))
+                {
+                    // a global as an i8 pointer
+                    if (auto* g = dyn_cast<GlobalVariable>(c))
+                        return "bitcast (" + ptrType(spaceOf(g), type(g->getValueType())) + " @"
+                               + quoted(g->getName()) + " to " + ptrType(spaceOf(g)) + ")";
+                    return constant(c, ptrSpace);
+                }
+                auto it = names.find(v);
+                if (it == names.end())
+                {
+                    diag.error("internal: value without a name");
+                    return "undef";
+                }
+                return it->second;
+            }
+
+            // "type value" of an operand
+            std::string typed(const Value* v, unsigned ptrSpace = SpaceUnknown)
+            {
+                unsigned space = ptrSpace == SpaceUnknown ? spaceOf(v) : ptrSpace;
+                return type(v->getType(), space) + " " + ref(v, space);
+            }
+
+            // A pointer operand, as a pointer to pointee: "T addrspace(n)* x"
+            std::string pointerTo(const Value* p, Type* pointee, unsigned& space)
+            {
+                space = spaceOf(p);
+                std::string to = ptrType(space, type(pointee));
+                if (auto* g = dyn_cast<GlobalVariable>(p))
+                {
+                    std::string from = ptrType(space, type(g->getValueType()));
+                    std::string name = "@" + quoted(g->getName());
+                    if (from == to)
+                        return to + " " + name;
+                    return to + " bitcast (" + from + " " + name + " to " + to + ")";
+                }
+                if (isa<ConstantPointerNull>(p)) return to + " null";
+                if (isa<UndefValue>(p)) return to + " undef";
+                if (to == ptrType(space))
+                    return to + " " + ref(p);
+                std::string t = temp();
+                line(t + " = bitcast " + ptrType(space) + " " + ref(p) + " to " + to);
+                return to + " " + t;
+            }
+
+            // An instruction's result t (a typed pointer) as the i8 pointer v
+            void castResult(const std::string& v, const std::string& t, const std::string& from, unsigned space)
+            {
+                line(v + " = bitcast " + from + " " + t + " to " + ptrType(space));
+            }
+
+            static std::string fastMath(const Instruction& inst)
+            {
+                if (!isa<FPMathOperator>(inst))
+                    return "";
+                FastMathFlags f = inst.getFastMathFlags();
+                if (f.isFast()) return "fast ";
+                std::string s;
+                if (f.noNaNs()) s += "nnan ";
+                if (f.noInfs()) s += "ninf ";
+                if (f.noSignedZeros()) s += "nsz ";
+                if (f.allowReciprocal()) s += "arcp ";
+                if (f.allowContract()) s += "contract ";
+                if (f.approxFunc()) s += "afn ";
+                if (f.allowReassoc()) s += "reassoc ";
+                return s;
+            }
+
+            static std::string align(MaybeAlign a)
+            {
+                return a ? ", align " + std::to_string(a->value()) : "";
+            }
+
+            void declare(const std::string& name, Type* ret, const std::vector<std::string>& params,
+                         bool pure)
+            {
+                if (declarations.count(name))
+                    return;
+                std::string s = "declare " + type(ret) + " @" + quoted(name) + "(";
+                for (size_t i = 0; i < params.size(); ++i)
+                    s += (i ? ", " : "") + params[i];
+                s += ")";
+                if (pure)
+                    s += " #1";
+                declarations[name] = s;
+            }
+
+            void call(const CallInst& ci, const std::string& v)
+            {
+                const Function* callee = ci.getCalledFunction();
+                if (!callee || ci.isInlineAsm())
+                {
+                    diag.error("indirect call or inline assembly in " + ci.getFunction()->getName().str());
+                    return;
+                }
+                std::string name = callee->getName().str();
+                unsigned numArgs = ci.arg_size();
+                bool pure = false;
+
+                if (auto* ii = dyn_cast<IntrinsicInst>(&ci))
+                {
+                    Intrinsic::ID id = ii->getIntrinsicID();
+                    std::string suffix = typeSuffix(ci.getType());
+                    bool mapped = false;
+                    for (const MathIntrinsic& m : mathIntrinsics)
+                        if (m.id == id && !suffix.empty())
+                        {
+                            bool fast = m.hasFast && ci.getFastMathFlags().approxFunc();
+                            name = std::string("air.") + (fast ? "fast_" : "") + m.air + "." + suffix;
+                            numArgs = m.args;
+                            mapped = pure = true;
+                        }
+                    for (const IntIntrinsic& m : intIntrinsics)
+                        if (m.id == id && !suffix.empty())
+                        {
+                            name = std::string("air.") + m.air + "." + m.sign + suffix;
+                            numArgs = m.args;
+                            mapped = pure = true;
+                        }
+                    if (id == Intrinsic::memcpy || id == Intrinsic::memmove || id == Intrinsic::memset)
+                    {
+                        const char* op = id == Intrinsic::memcpy ? "memcpy" : id == Intrinsic::memmove ? "memmove" : "memset";
+                        unsigned dst = spaceOf(ci.getArgOperand(0));
+                        name = std::string("llvm.") + op + ".p" + std::to_string(dst) + "i8";
+                        if (id != Intrinsic::memset)
+                            name += ".p" + std::to_string(spaceOf(ci.getArgOperand(1))) + "i8";
+                        name += "." + typeSuffix(ci.getArgOperand(2)->getType());
+                        mapped = true;
+                    }
+                    if (!mapped)
+                    {
+                        diag.error("intrinsic " + name + " has no AIR equivalent (yet)");
+                        return;
+                    }
+                }
+
+                std::vector<std::string> args, params;
+                if (isRuntime(name))
+                {
+                    args.push_back(ptrType(SpaceThread) + " %state");
+                    params.push_back(ptrType(SpaceThread));
+                }
+                for (unsigned i = 0; i < numArgs; ++i)
+                {
+                    const Value* a = ci.getArgOperand(i);
+                    args.push_back(typed(a));
+                    params.push_back(type(a->getType(), spaceOf(a)));
+                }
+                declare(name, ci.getType(), params, pure);
+
+                std::string s = ci.getType()->isVoidTy() ? "" : v + " = ";
+                s += "call " + fastMath(ci) + type(ci.getType(), spaceOf(&ci)) + " @" + quoted(name) + "(";
+                for (size_t i = 0; i < args.size(); ++i)
+                    s += (i ? ", " : "") + args[i];
+                line(s + ")");
+            }
+
+            void instruction(const Instruction& inst)
+            {
+                std::string v = names[&inst];
+                unsigned space = spaceOf(&inst);
+
+                if (auto* ret = dyn_cast<ReturnInst>(&inst))
+                    line(ret->getReturnValue() ? "ret " + typed(ret->getReturnValue()) : "ret void");
+                else if (auto* br = dyn_cast<BranchInst>(&inst))
+                {
+                    if (br->isUnconditional())
+                        line("br label " + names[br->getSuccessor(0)]);
+                    else
+                        line("br " + typed(br->getCondition()) + ", label " + names[br->getSuccessor(0)]
+                             + ", label " + names[br->getSuccessor(1)]);
+                }
+                else if (auto* sw = dyn_cast<SwitchInst>(&inst))
+                {
+                    std::string s = "switch " + typed(sw->getCondition()) + ", label "
+                                    + names[sw->getDefaultDest()] + " [";
+                    for (auto& c : sw->cases())
+                        s += " " + typed(c.getCaseValue()) + ", label " + names[c.getCaseSuccessor()];
+                    line(s + " ]");
+                }
+                else if (isa<UnreachableInst>(inst))
+                    line("unreachable");
+                else if (auto* phi = dyn_cast<PHINode>(&inst))
+                {
+                    std::string s = v + " = phi " + type(phi->getType(), space);
+                    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i)
+                        s += std::string(i ? "," : "") + " [ " + ref(phi->getIncomingValue(i), space) + ", "
+                             + names[phi->getIncomingBlock(i)] + " ]";
+                    line(s);
+                }
+                else if (auto* sel = dyn_cast<SelectInst>(&inst))
+                    line(v + " = select " + fastMath(inst) + typed(sel->getCondition()) + ", "
+                         + typed(sel->getTrueValue(), space) + ", " + typed(sel->getFalseValue(), space));
+                else if (auto* bin = dyn_cast<BinaryOperator>(&inst))
+                {
+                    std::string flags;
+                    if (isa<OverflowingBinaryOperator>(bin))
+                    {
+                        if (bin->hasNoUnsignedWrap()) flags += "nuw ";
+                        if (bin->hasNoSignedWrap()) flags += "nsw ";
+                    }
+                    if (isa<PossiblyExactOperator>(bin) && bin->isExact())
+                        flags += "exact ";
+                    line(v + " = " + bin->getOpcodeName() + " " + flags + fastMath(inst)
+                         + typed(bin->getOperand(0)) + ", " + ref(bin->getOperand(1)));
+                }
+                else if (auto* un = dyn_cast<UnaryOperator>(&inst))
+                    line(v + " = " + un->getOpcodeName() + " " + fastMath(inst) + typed(un->getOperand(0)));
+                else if (auto* cmp = dyn_cast<CmpInst>(&inst))
+                {
+                    const Value* a = cmp->getOperand(0);
+                    const Value* b = cmp->getOperand(1);
+                    unsigned ps = a->getType()->isPointerTy() ? (isa<Constant>(a) ? spaceOf(b) : spaceOf(a)) : SpaceDevice;
+                    line(v + " = " + cmp->getOpcodeName() + " " + fastMath(inst)
+                         + CmpInst::getPredicateName(cmp->getPredicate()).str() + " "
+                         + type(a->getType(), ps) + " " + ref(a, ps) + ", " + ref(b, ps));
+                }
+                else if (auto* alloca = dyn_cast<AllocaInst>(&inst))
+                {
+                    std::string t = type(alloca->getAllocatedType());
+                    std::string count = alloca->isArrayAllocation() ? ", " + typed(alloca->getArraySize()) : "";
+                    if (t == "i8")
+                        line(v + " = alloca i8" + count + align(alloca->getAlign()));
+                    else
+                    {
+                        std::string a = temp();
+                        line(a + " = alloca " + t + count + align(alloca->getAlign()));
+                        castResult(v, a, ptrType(SpaceThread, t), SpaceThread);
+                    }
+                }
+                else if (auto* load = dyn_cast<LoadInst>(&inst))
+                {
+                    unsigned ps;
+                    std::string p = pointerTo(load->getPointerOperand(), load->getType(), ps);
+                    line(v + " = load " + std::string(load->isVolatile() ? "volatile " : "")
+                         + type(load->getType()) + ", " + p + align(load->getAlign()));
+                }
+                else if (auto* store = dyn_cast<StoreInst>(&inst))
+                {
+                    unsigned ps;
+                    const Value* val = store->getValueOperand();
+                    std::string p = pointerTo(store->getPointerOperand(), val->getType(), ps);
+                    line(std::string("store ") + (store->isVolatile() ? "volatile " : "")
+                         + type(val->getType()) + " " + ref(val) + ", " + p + align(store->getAlign()));
+                }
+                else if (auto* gep = dyn_cast<GetElementPtrInst>(&inst))
+                {
+                    if (gep->getType()->isVectorTy())
+                    {
+                        diag.error("vector GEPs are not supported");
+                        return;
+                    }
+                    unsigned ps;
+                    Type* source = gep->getSourceElementType();
+                    std::string p = pointerTo(gep->getPointerOperand(), source, ps);
+                    std::vector<Value*> indices(gep->idx_begin(), gep->idx_end());
+                    Type* result = GetElementPtrInst::getIndexedType(source, indices);
+                    std::string s = (gep->isInBounds() ? "getelementptr inbounds " : "getelementptr ")
+                                    + type(source) + ", " + p;
+                    for (const Value* i : indices)
+                        s += ", " + typed(i);
+                    std::string rt = type(result);
+                    if (rt == "i8")
+                        line(v + " = " + s);
+                    else
+                    {
+                        std::string g = temp();
+                        line(g + " = " + s);
+                        castResult(v, g, ptrType(ps, rt), ps);
+                    }
+                }
+                else if (auto* cast = dyn_cast<CastInst>(&inst))
+                {
+                    const Value* src = cast->getOperand(0);
+                    if (isa<BitCastInst>(cast) && cast->getType()->isPointerTy())
+                        names[&inst] = ref(src); // no-op with opaque pointers
+                    else if (isa<AddrSpaceCastInst>(cast))
+                        diag.error("address space casts are not supported");
+                    else
+                        line(v + " = " + cast->getOpcodeName() + " " + typed(src) + " to "
+                             + type(cast->getType(), space));
+                }
+                else if (auto* ci = dyn_cast<CallInst>(&inst))
+                    call(*ci, v);
+                else if (auto* ee = dyn_cast<ExtractElementInst>(&inst))
+                    line(v + " = extractelement " + typed(ee->getVectorOperand()) + ", " + typed(ee->getIndexOperand()));
+                else if (auto* ie = dyn_cast<InsertElementInst>(&inst))
+                    line(v + " = insertelement " + typed(ie->getOperand(0)) + ", " + typed(ie->getOperand(1))
+                         + ", " + typed(ie->getOperand(2)));
+                else if (auto* sv = dyn_cast<ShuffleVectorInst>(&inst))
+                {
+                    SmallVector<int, 16> mask;
+                    sv->getShuffleMask(mask);
+                    std::string m = "<";
+                    for (size_t i = 0; i < mask.size(); ++i)
+                        m += (i ? ", i32 " : "i32 ") + (mask[i] < 0 ? std::string("undef") : std::to_string(mask[i]));
+                    line(v + " = shufflevector " + typed(sv->getOperand(0)) + ", " + typed(sv->getOperand(1))
+                         + ", <" + std::to_string(mask.size()) + " x i32> " + m + ">");
+                }
+                else if (auto* ev = dyn_cast<ExtractValueInst>(&inst))
+                {
+                    std::string s = v + " = extractvalue " + typed(ev->getAggregateOperand());
+                    for (unsigned i : ev->indices())
+                        s += ", " + std::to_string(i);
+                    line(s);
+                }
+                else if (auto* iv = dyn_cast<InsertValueInst>(&inst))
+                {
+                    std::string s = v + " = insertvalue " + typed(iv->getAggregateOperand()) + ", "
+                                    + typed(iv->getInsertedValueOperand());
+                    for (unsigned i : iv->indices())
+                        s += ", " + std::to_string(i);
+                    line(s);
+                }
+                else if (auto* fr = dyn_cast<FreezeInst>(&inst))
+                {
+                    if (fr->getType()->isPointerTy())
+                        names[&inst] = ref(fr->getOperand(0));
+                    else
+                        line(v + " = freeze " + typed(fr->getOperand(0)));
+                }
+                else
+                    diag.error(std::string("unsupported instruction '") + inst.getOpcodeName() + "' in "
+                               + inst.getFunction()->getName().str());
+            }
+
+            std::string function(Function& f)
+            {
+                names.clear();
+                body.clear();
+                nextTemp = 0;
+                unsigned n = 0;
+                std::string header = "define " + type(f.getReturnType()) + " @" + quoted(f.getName()) + "(";
+                if (options.passState)
+                {
+                    header += ptrType(SpaceThread) + " %state";
+                    ++n;
+                }
+                for (Argument& a : f.args())
+                {
+                    names[&a] = "%a" + std::to_string(n);
+                    header += (n ? ", " : "") + type(a.getType(), spaceOf(&a)) + " " + names[&a];
+                    ++n;
+                }
+                header += ") #0 {\n";
+                n = 0;
+                for (BasicBlock& bb : f)
+                {
+                    names[&bb] = "%bb" + std::to_string(n++);
+                    for (Instruction& inst : bb)
+                        if (!inst.getType()->isVoidTy())
+                            names[&inst] = "%v" + std::to_string(nextTemp++);
+                }
+                for (BasicBlock& bb : f)
+                {
+                    body += names[&bb].substr(1) + ":\n";
+                    for (Instruction& inst : bb)
+                        instruction(inst);
+                }
+                return header + body + "}\n";
+            }
+
+            std::string global(GlobalVariable& g)
+            {
+                std::string s = "@" + quoted(g.getName()) + " = internal addrspace(" + std::to_string(SpaceConstant)
+                                + ") constant " + type(g.getValueType()) + " ";
+                s += g.hasInitializer() ? constant(g.getInitializer()) : "zeroinitializer";
+                return s + align(g.getAlign()) + "\n";
+            }
+        };
+    } // namespace
+
+    void writeAir(Module& module, const SpaceMap& spaces, const Options& options, raw_ostream& out,
+                  Diagnostics& diag)
+    {
+        Writer w(module, spaces, options, diag);
+
+        std::string functions;
+        for (Function& f : module)
+            if (!f.isDeclaration())
+                functions += "\n" + w.function(f);
+
+        out << "; generated by fake_owl_air from " << module.getModuleIdentifier() << "\n";
+        out << "target datalayout = \"e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32"
+               "-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128"
+               "-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32\"\n";
+        out << "target triple = \"air64-apple-macosx14.0.0\"\n\n";
+
+        for (StructType* st : module.getIdentifiedStructTypes())
+        {
+            out << "%" << quoted(st->getName()) << " = type ";
+            if (st->isOpaque())
+            {
+                out << "opaque\n";
+                continue;
+            }
+            out << (st->isPacked() ? "<{ " : "{ ");
+            for (unsigned i = 0; i < st->getNumElements(); ++i)
+                out << (i ? ", " : "") << w.type(st->getElementType(i));
+            out << (st->isPacked() ? " }>\n" : " }\n");
+        }
+        out << "\n";
+        for (GlobalVariable& g : module.globals())
+            if (g.isConstant() && !g.use_empty())
+                out << w.global(g);
+
+        out << functions << "\n";
+        for (auto& [name, decl] : w.declarations)
+            out << decl << "\n";
+
+        out << "\nattributes #0 = { nounwind }\n";
+        out << "attributes #1 = { nounwind readnone }\n\n";
+        out << "!llvm.module.flags = !{!0}\n"
+               "!air.version = !{!1}\n"
+               "!air.language_version = !{!2}\n"
+               "!0 = !{i32 1, !\"wchar_size\", i32 4}\n"
+               "!1 = !{i32 2, i32 6, i32 0}\n"
+               "!2 = !{!\"Metal\", i32 3, i32 1, i32 0}\n";
+    }
+} // air
