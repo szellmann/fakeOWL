@@ -53,10 +53,69 @@ namespace air
         }
     }
 
+    // ARM NEON intrinsics (from SIMD code written for the CPU, compiled
+    // for arm64 hosts), expanded into generic operations. NaN handling may
+    // differ: fmin/fmax become minnum/maxnum (AIR's fmin/fmax), which
+    // return the other operand where NEON returns NaN. The reciprocal
+    // (square root) estimates are exact here; the Newton steps that
+    // usually follow them keep them so.
+    static bool expandNeonIntrinsic(IntrinsicInst& call)
+    {
+        StringRef name = call.getCalledFunction()->getName();
+        const StringRef prefix = "llvm.aarch64.neon.";
+        if (!name.starts_with(prefix))
+            return false;
+        // fmin.v4f32 -> fmin
+        StringRef op = name.drop_front(prefix.size()).split('.').first;
+
+        IRBuilder<> b(&call);
+        Type* t = call.getType();
+        auto arg = [&](unsigned i) { return call.getArgOperand(i); };
+        auto one = [&](Type* ty) { return ConstantFP::get(ty, 1.0); };
+        Value* result = nullptr;
+
+        if (op == "fmin" || op == "fminnm")
+            result = b.CreateBinaryIntrinsic(Intrinsic::minnum, arg(0), arg(1));
+        else if (op == "fmax" || op == "fmaxnm")
+            result = b.CreateBinaryIntrinsic(Intrinsic::maxnum, arg(0), arg(1));
+        else if (op == "fminv" || op == "fminnmv" || op == "fmaxv" || op == "fmaxnmv")
+        {
+            // across the vector's elements
+            Intrinsic::ID id = op.starts_with("fmin") ? Intrinsic::minnum : Intrinsic::maxnum;
+            Value* vec = arg(0);
+            auto* vt = dyn_cast<FixedVectorType>(vec->getType());
+            if (!vt)
+                return false;
+            result = b.CreateExtractElement(vec, uint64_t(0));
+            for (unsigned i = 1; i < vt->getNumElements(); ++i)
+                result = b.CreateBinaryIntrinsic(id, result, b.CreateExtractElement(vec, uint64_t(i)));
+        }
+        else if (op == "frecpe")
+            result = b.CreateFDiv(one(t), arg(0));
+        else if (op == "frecps")
+            // 2 - a*b
+            result = b.CreateFSub(ConstantFP::get(t, 2.0), b.CreateFMul(arg(0), arg(1)));
+        else if (op == "frsqrte")
+            result = b.CreateFDiv(one(t), b.CreateUnaryIntrinsic(Intrinsic::sqrt, arg(0)));
+        else if (op == "frsqrts")
+            // (3 - a*b) / 2
+            result = b.CreateFMul(b.CreateFSub(ConstantFP::get(t, 3.0), b.CreateFMul(arg(0), arg(1))),
+                                  ConstantFP::get(t, 0.5));
+        else
+            return false;
+
+        call.replaceAllUsesWith(result);
+        call.eraseFromParent();
+        return true;
+    }
+
     // Intrinsics without an AIR equivalent, expanded into integer
     // operations on the bits of the float (scalar or vector)
     static bool expandIntrinsic(IntrinsicInst& call)
     {
+        if (expandNeonIntrinsic(call))
+            return true;
+
         Intrinsic::ID id = call.getIntrinsicID();
         if (id != Intrinsic::copysign && id != Intrinsic::is_fpclass)
             return false;
