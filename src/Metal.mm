@@ -180,6 +180,15 @@ namespace fake
             vm_range_t Heap::ranges[Heap::MaxRanges];
             size_t Heap::numRanges = 0;
 
+            // A pipeline for launches with programs of several modules,
+            // and the table of the programs' visible functions it calls
+            // them through (program ids are indices into it)
+            struct CrossModulePipeline
+            {
+                id<MTLComputePipelineState> pipeline;
+                id<MTLVisibleFunctionTable> table;
+            };
+
             struct ModuleData
             {
                 std::string path;
@@ -189,6 +198,14 @@ namespace fake
                 // For launches that trace nested instance groups; made
                 // when first needed
                 id<MTLComputePipelineState> nestedPipeline;
+                // Name of the visible function of each program, by
+                // program id (see fake_owl_air)
+                std::map<uint32_t, std::string> visible;
+                // For launches of the module's ray generation programs
+                // with programs of other modules; by the visible functions
+                // of their programs (and whether nested); made when first
+                // needed
+                std::map<std::string, CrossModulePipeline> crossModule;
             };
 
             // Collects data for the GPU in one buffer; GPU addresses of
@@ -962,12 +979,21 @@ namespace fake
             return storage;
         }
 
-        id<MTLComputePipelineState> makePipeline(id<MTLLibrary> library, NSString* name, bool nested,
-                                                 const std::string& path)
+        MTLFunctionConstantValues* functionConstants(bool nested, bool crossModule)
         {
-            NSError* error = nil;
             MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
             [constants setConstantValue:&nested type:MTLDataTypeBool atIndex:0];
+            [constants setConstantValue:&crossModule type:MTLDataTypeBool atIndex:1];
+            return constants;
+        }
+
+        // linked: visible functions of programs (cross-module launches)
+        id<MTLComputePipelineState> makePipeline(id<MTLLibrary> library, NSString* name, bool nested,
+                                                 const std::string& path,
+                                                 NSArray<id<MTLFunction>>* linked = nil)
+        {
+            NSError* error = nil;
+            MTLFunctionConstantValues* constants = functionConstants(nested, linked != nil);
             id<MTLFunction> function = [library newFunctionWithName:name constantValues:constants error:&error];
             id<MTLComputePipelineState> pipeline = nil;
             // Recursive programs (tracing from closest-hit) need a call
@@ -977,6 +1003,12 @@ namespace fake
                 MTLComputePipelineDescriptor* desc = [MTLComputePipelineDescriptor new];
                 desc.computeFunction = function;
                 desc.maxCallStackDepth = depth;
+                if (linked != nil)
+                {
+                    MTLLinkedFunctions* functions = [MTLLinkedFunctions new];
+                    functions.functions = linked;
+                    desc.linkedFunctions = functions;
+                }
                 error = nil;
                 pipeline = [device() newComputePipelineStateWithDescriptor:desc
                                                                    options:MTLPipelineOptionNone
@@ -1011,8 +1043,87 @@ namespace fake
                 id<MTLComputePipelineState> bounds = makePipeline(library, @"fakeOwlBounds", false, path);
                 if (launch == nil || bounds == nil)
                     return nullptr;
-                return new ModuleData{ path, library, launch, bounds, nil };
+                ModuleData* md = new ModuleData{ path, library, launch, bounds, nil };
+                // fakeOwlVisible_<tag>_<program>
+                for (NSString* name in library.functionNames)
+                {
+                    std::string n = name.UTF8String;
+                    static const std::string prefix = "fakeOwlVisible_";
+                    size_t tagEnd = n.find('_', prefix.size());
+                    if (n.compare(0, prefix.size(), prefix) == 0 && tagEnd != std::string::npos)
+                        md->visible[programId(n.substr(tagEnd + 1))] = n;
+                }
+                return md;
             }
+        }
+
+        // The pipeline of a launch of md's ray generation program with
+        // programs of other modules: programs[i] gets table index i + 1
+        // (0: none)
+        const CrossModulePipeline* crossModulePipeline(ModuleData* md, const std::vector<const Program*>& programs,
+                                                       bool nested)
+        {
+            std::string key = nested ? "nested" : "";
+            std::vector<std::string> names;
+            for (const Program* p : programs)
+            {
+                ModuleData* pmd = p->module != nullptr ? (ModuleData*)p->module->handle : nullptr;
+                std::string name;
+                if (pmd != nullptr)
+                {
+                    auto v = pmd->visible.find(programId(p));
+                    if (v != pmd->visible.end())
+                        name = v->second;
+                }
+                if (name.empty())
+                {
+                    FAKE_LOG(fake::logging::Level::Error) << "Metal backend: no visible function of program "
+                                                          << programId(p) << " (module built by an older fake_owl_air?)";
+                    return nullptr;
+                }
+                names.push_back(name);
+                key += " " + name;
+            }
+            auto it = md->crossModule.find(key);
+            if (it != md->crossModule.end())
+                return it->second.pipeline != nil ? &it->second : nullptr;
+
+            // Each function once: programs of the same module, loaded
+            // twice, share their visible functions' names
+            CrossModulePipeline& cmp = md->crossModule[key];
+            NSMutableArray<id<MTLFunction>>* linked = [NSMutableArray array];
+            std::vector<id<MTLFunction>> functions;
+            std::map<std::string, id<MTLFunction>> byName;
+            for (size_t i = 0; i < programs.size(); ++i)
+            {
+                id<MTLFunction>& f = byName[names[i]];
+                if (f == nil)
+                {
+                    NSError* error = nil;
+                    ModuleData* pmd = (ModuleData*)programs[i]->module->handle;
+                    f = [pmd->library newFunctionWithName:@(names[i].c_str())
+                                           constantValues:functionConstants(nested, true)
+                                                    error:&error];
+                    if (f == nil)
+                    {
+                        FAKE_LOG(fake::logging::Level::Error) << "Could not get " << names[i] << " from "
+                                << pmd->path << (error != nil ? std::string(": ")
+                                                 + error.localizedDescription.UTF8String : "");
+                        return nullptr;
+                    }
+                    [linked addObject:f];
+                }
+                functions.push_back(f);
+            }
+            cmp.pipeline = makePipeline(md->library, @"fakeOwlLaunch", nested, md->path, linked);
+            if (cmp.pipeline == nil)
+                return nullptr;
+            MTLVisibleFunctionTableDescriptor* desc = [MTLVisibleFunctionTableDescriptor new];
+            desc.functionCount = programs.size() + 1;
+            cmp.table = [cmp.pipeline newVisibleFunctionTableWithDescriptor:desc];
+            for (size_t i = 0; i < functions.size(); ++i)
+                [cmp.table setFunction:[cmp.pipeline functionHandleWithFunction:functions[i]] atIndex:i + 1];
+            return &cmp;
         }
 
         void releaseModule(void* handle)
@@ -1031,10 +1142,20 @@ namespace fake
                 GpuData data;
                 data.heap = Heap::get().update();
 
+                // Program ids are written last: ids (see fake_owl_air) if
+                // all programs are the ray generation program's module's,
+                // indices into a table of their visible functions otherwise
+                std::vector<std::pair<size_t, const Program*>> programAt;
+                auto useProgram = [&](size_t offset, const Program* program)
+                {
+                    if (programId(program) != 0)
+                        programAt.push_back({ offset, program });
+                };
+
                 size_t launchOffset = data.add(nullptr, sizeof(MetalLaunch));
+                useProgram(launchOffset + offsetof(MetalLaunch, rayGen.programId), rayGen);
                 {
                     MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
-                    launch.rayGen.programId = programId(rayGen);
                     launch.launchDims[0] = uint32_t(w);
                     launch.launchDims[1] = uint32_t(h);
                 }
@@ -1054,7 +1175,7 @@ namespace fake
                     size_t r = missOffset + i * sizeof(Record);
                     if (miss[i] == nullptr || programId(miss[i]) == 0)
                         continue;
-                    data.at<Record>(r).programId = programId(miss[i]);
+                    useProgram(r + offsetof(Record, programId), miss[i]);
                     data.pointer(r + offsetof(Record, sbtData), data.add(miss[i]));
                 }
 
@@ -1078,11 +1199,11 @@ namespace fake
                         for (uint32_t rt = 0; rt < numRayTypes; ++rt)
                         {
                             size_t r = offset + (g * numRayTypes + rt) * sizeof(HitRecord);
-                            HitRecord& rec = data.at<HitRecord>(r);
-                            rec.closestHit = programId(geom->getClosestHitProg(int(rt)));
-                            rec.anyHit = programId(geom->getAnyHitProg(int(rt)));
+                            useProgram(r + offsetof(HitRecord, closestHit), geom->getClosestHitProg(int(rt)));
+                            useProgram(r + offsetof(HitRecord, anyHit), geom->getAnyHitProg(int(rt)));
                             if (a->user)
-                                rec.intersection = programId(((const UserGeom*)geom)->getIntersectProg(int(rt)));
+                                useProgram(r + offsetof(HitRecord, intersection),
+                                           ((const UserGeom*)geom)->getIntersectProg(int(rt)));
                             data.pointer(r + offsetof(HitRecord, sbtData), gd->second);
                         }
                     }
@@ -1179,12 +1300,44 @@ namespace fake
                     usedTextures.push_back(acc->texture);
                 }
 
+                bool crossModule = std::any_of(programAt.begin(), programAt.end(),
+                                               [&](const auto& pa) { return pa.second->module != module; });
+                const CrossModulePipeline* cmp = nullptr;
+                if (crossModule)
+                {
+                    // In an order that does not depend on the scene's
+                    // (pipelines are made per set of programs)
+                    std::vector<const Program*> programs;
+                    for (const auto& pa : programAt)
+                        programs.push_back(pa.second);
+                    std::sort(programs.begin(), programs.end(), [](const Program* a, const Program* b)
+                    {
+                        return a->module != b->module ? std::less<const Module*>()(a->module, b->module)
+                                                      : programId(a) < programId(b);
+                    });
+                    programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
+                    cmp = crossModulePipeline(md, programs, nested);
+                    if (cmp == nullptr)
+                        return;
+                    for (const auto& [offset, program] : programAt)
+                        data.at<uint32_t>(offset) = uint32_t(std::find(programs.begin(), programs.end(), program)
+                                                             - programs.begin()) + 1;
+                    data.at<MetalLaunch>(launchOffset).programs = cmp->table.gpuResourceID._impl;
+                }
+                else
+                {
+                    for (const auto& [offset, program] : programAt)
+                        data.at<uint32_t>(offset) = programId(program);
+                }
+
                 id<MTLBuffer> buffer = data.upload();
 
                 id<MTLCommandBuffer> commands = [queue() commandBuffer];
                 id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
                 id<MTLComputePipelineState> pipeline = md->pipeline;
-                if (nested)
+                if (cmp != nullptr)
+                    pipeline = cmp->pipeline;
+                else if (nested)
                 {
                     if (md->nestedPipeline == nil)
                         md->nestedPipeline = makePipeline(md->library, @"fakeOwlLaunch", true, md->path);
@@ -1194,6 +1347,8 @@ namespace fake
                 [encoder setComputePipelineState:pipeline];
                 [encoder setBuffer:buffer offset:launchOffset atIndex:0];
                 [encoder useResource:buffer usage:MTLResourceUsageRead];
+                if (cmp != nullptr)
+                    [encoder useResource:cmp->table usage:MTLResourceUsageRead];
                 for (id<MTLAccelerationStructure> a : accels)
                     [encoder useResource:a usage:MTLResourceUsageRead];
                 for (id<MTLTexture> t : usedTextures)

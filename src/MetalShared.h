@@ -15,6 +15,7 @@
 #define FAKE_OWL_TEXTURE2D ::metal::texture2d<float>
 #define FAKE_OWL_TEXTURE3D ::metal::texture3d<float>
 #define FAKE_OWL_SAMPLER ::metal::sampler
+#define FAKE_OWL_PROGRAM_TABLE ::metal::visible_function_table<void(thread void*)>
 #else
 #include <cstdint>
 #define FAKE_OWL_GPU_PTR(T) uint64_t
@@ -22,6 +23,7 @@
 #define FAKE_OWL_TEXTURE2D uint64_t
 #define FAKE_OWL_TEXTURE3D uint64_t
 #define FAKE_OWL_SAMPLER uint64_t
+#define FAKE_OWL_PROGRAM_TABLE uint64_t // MTLResourceID
 #endif
 
 namespace fake
@@ -140,6 +142,10 @@ namespace fake
             // host prints after the launch; nullptr: no printing
             uint32_t logCapacity;
             FAKE_OWL_GPU_PTR(uint8_t) log;
+            // Launches with programs of several modules (pipelines made
+            // with fakeOwlCrossModule set): program ids are indices into
+            // this table of the programs' visible functions
+            FAKE_OWL_PROGRAM_TABLE programs;
         };
 
         // The log starts with the number of bytes used, records follow:

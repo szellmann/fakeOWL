@@ -773,6 +773,7 @@ namespace air
         Writer w(module, spaces, options, diag);
 
         std::string functions;
+        std::vector<std::string> visible;
         for (Function& f : module)
             if (!f.isDeclaration())
                 functions += "\n" + w.function(f);
@@ -844,6 +845,17 @@ namespace air
             dispatcher("fakeOwlCallIntersection", "__intersection__");
             dispatcher("fakeOwlCallMiss", "__miss__");
             dispatcher("fakeOwlCallBounds", "__boundsFunc__");
+
+            // Visible functions of the programs (see Options::moduleTag)
+            for (const Entry& e : options.entries)
+            {
+                if (e.name.find("__boundsFunc__") == 0)
+                    continue;
+                std::string name = "fakeOwlVisible_" + options.moduleTag + "_" + e.name;
+                out << "define void @" << quoted(name) << "(" << state << ") #0 {\n"
+                    << "entry:\n  call void @" << quoted(e.name) << "(" << state << ")\n  ret void\n}\n\n";
+                visible.push_back(name);
+            }
         }
 
         for (auto& [name, decl] : w.declarations)
@@ -857,5 +869,21 @@ namespace air
                "!0 = !{i32 1, !\"wchar_size\", i32 4}\n"
                "!1 = !{i32 2, i32 6, i32 0}\n"
                "!2 = !{!\"Metal\", i32 3, i32 1, i32 0}\n";
+        if (!visible.empty())
+        {
+            // !{function, !{}, arguments}, as metal writes for [[visible]]
+            unsigned first = 3, empty = first + unsigned(visible.size()), args = empty + 1;
+            out << "!air.visible = !{";
+            for (size_t i = 0; i < visible.size(); ++i)
+                out << (i ? ", !" : "!") << first + i;
+            out << "}\n";
+            for (size_t i = 0; i < visible.size(); ++i)
+                out << "!" << first + i << " = !{void (" << ptrType(SpaceThread) << ")* @" << quoted(visible[i])
+                    << ", !" << empty << ", !" << args << "}\n";
+            out << "!" << empty << " = !{}\n";
+            out << "!" << args << " = !{!" << args + 1 << "}\n";
+            out << "!" << args + 1 << " = !{i32 0, !\"air.visible_input\", !\"air.arg_type_name\", !\"void\", "
+                   "!\"air.arg_name\", !\"state\"}\n";
+        }
     }
 } // air

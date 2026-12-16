@@ -64,6 +64,14 @@ namespace
     constant bool fakeOwlNestedInstances = is_function_constant_defined(fakeOwlNestedInstancesValue)
                                            && fakeOwlNestedInstancesValue;
 
+    // Pipelines for launches whose programs come from several modules
+    // are made with this set: programs are called through the launch's
+    // table of their visible functions (with this unset, by id through
+    // the module's own fakeOwlCall<Kind>())
+    constant bool fakeOwlCrossModuleValue [[function_constant(1)]];
+    constant bool fakeOwlCrossModule = is_function_constant_defined(fakeOwlCrossModuleValue)
+                                       && fakeOwlCrossModuleValue;
+
     // The instances around the innermost one, outermost first
     struct NestedInstances
     {
@@ -108,6 +116,14 @@ extern "C" void fakeOwlCallBounds(thread void* state, uint id, device const void
                                   thread void* bounds, int primID);
 
 #define S ((thread State*)state)
+
+#define FAKE_OWL_CALL(Kind, state, id)                       \
+    do {                                                     \
+        if (fakeOwlCrossModule)                              \
+            ((thread State*)(state))->launch->programs[id](state); \
+        else                                                 \
+            fakeOwlCall##Kind(state, id);                    \
+    } while (false)
 
 extern "C" uint fakeOwlLaunchIndex(thread void* state, uint dim) { return dim < 2 ? S->launchIndex[dim] : 0; }
 extern "C" uint fakeOwlLaunchDims(thread void* state, uint dim) { return dim < 2 ? S->launch->launchDims[dim] : 1; }
@@ -253,7 +269,7 @@ extern "C" uint fakeOwlReportIntersection(thread void* state, float hitT, uint h
     if (S->anyHit != 0)
     {
         S->ignored = false;
-        fakeOwlCallAnyHit(state, S->anyHit);
+        FAKE_OWL_CALL(AnyHit, state, S->anyHit);
         if (S->ignored)
         {
             S->tmax = tmax;
@@ -380,7 +396,7 @@ namespace
                 sub.attributes[0] = as_type<uint>(b.x);
                 sub.attributes[1] = as_type<uint>(b.y);
                 if (rec->anyHit != 0)
-                    fakeOwlCallAnyHit(&sub, rec->anyHit);
+                    FAKE_OWL_CALL(AnyHit, &sub, rec->anyHit);
                 if (!sub.ignored)
                 {
                     query.commit_triangle_intersection();
@@ -390,7 +406,7 @@ namespace
             else if (rec->intersection != 0)
             {
                 sub.primitiveType = PrimitiveTypeCustom;
-                fakeOwlCallIntersection(&sub, rec->intersection);
+                FAKE_OWL_CALL(Intersection, &sub, rec->intersection);
                 if (sub.reported)
                 {
                     query.commit_bounding_box_intersection(sub.tmax);
@@ -436,7 +452,7 @@ namespace
                 for (uint i = 0; i < 8; ++i)
                     sub.attributes[i] = boxAttributes[i];
             }
-            fakeOwlCallClosestHit(&sub, rec->closestHit);
+            FAKE_OWL_CALL(ClosestHit, &sub, rec->closestHit);
             return true;
         }
         return false;
@@ -505,7 +521,7 @@ extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
     sub.instance = nullptr;
     sub.nested = nullptr;
     sub.tmax = tmax;
-    fakeOwlCallMiss(&sub, launch->miss[missIndex].programId);
+    FAKE_OWL_CALL(Miss, &sub, launch->miss[missIndex].programId);
 }
 
 // For pointers device code loads from memory: host pointers into the
@@ -627,7 +643,7 @@ kernel void fakeOwlLaunch(constant MetalLaunch& launch [[buffer(0)]],
     state.p1 = nullptr;
     state.instance = nullptr;
     state.nested = nullptr;
-    fakeOwlCallRayGen(&state, launch.rayGen.programId);
+    FAKE_OWL_CALL(RayGen, &state, launch.rayGen.programId);
 }
 
 // Runs a bounds program for each primitive of a user geometry; boxes as

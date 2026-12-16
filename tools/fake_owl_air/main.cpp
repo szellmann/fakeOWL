@@ -11,10 +11,12 @@
 //            of a pointer parameter: thread, device or constant (default:
 //            device)
 
+#include <cstdio>
 #include <cstring>
 
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IRReader/IRReader.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/SourceMgr.h>
 
@@ -84,6 +86,17 @@ int main(int argc, char** argv)
     air::Diagnostics diag;
     if (options.passState)
     {
+        // The tag of the visible functions: a hash of the input, which
+        // differs between modules (and is the same for the same module)
+        auto buffer = llvm::MemoryBuffer::getFile(input);
+        uint64_t h = 14695981039346656037ull;
+        if (buffer)
+            for (char c : (*buffer)->getBuffer())
+                h = (h ^ uint8_t(c)) * 1099511628211ull;
+        char tag[17];
+        snprintf(tag, sizeof(tag), "%016llx", (unsigned long long)h);
+        options.moduleTag = tag;
+
         options.entries = air::optixPrograms(*module);
         if (options.entries.empty())
             diag.error("no OptiX programs in the module");

@@ -42,6 +42,12 @@ namespace air
         // runtime function (named <runtimePrefix>...) gets as first argument
         bool passState = false;
         std::string runtimePrefix = "fakeOwl";
+        // OptiX programs: each also gets a visible function, named
+        // fakeOwlVisible_<moduleTag>_<program>, that launches whose
+        // programs come from several modules call through a visible
+        // function table (the tag keeps the names of different modules
+        // apart: Metal links functions of one name only once)
+        std::string moduleTag;
     };
 
     // Id of an OptiX program (FNV-1a of its name, e.g. __miss__miss); the

@@ -53,3 +53,7 @@ fake_owl_add_image_test(sample05-rtow s05-rtow.png)
 if (FAKE_OWL_BACKEND STREQUAL "visionaray")
     fake_owl_add_image_test(sample08-sierpinski s08-sierpinski.png)
 endif()
+
+# Not an image test: checks the pixels of a launch with programs of
+# several modules itself
+add_subdirectory(multiModule)
