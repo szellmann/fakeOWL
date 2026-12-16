@@ -37,6 +37,10 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
         endif()
     endforeach()
 
+    # NDEBUG as CMake's build types give it to host code (asserts
+    # would need a runtime function Metal doesn't have)
+    list(APPEND defines "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-DNDEBUG>")
+
     set(fakeOwlCudaArch 600)
     if (DEFINED FAKE_OWL_CUDA_ARCH)
         set(fakeOwlCudaArch ${FAKE_OWL_CUDA_ARCH})
