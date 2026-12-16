@@ -45,6 +45,9 @@ namespace fake
         std::vector<Group*> instances;
         std::vector<float> transforms;
         std::vector<uint32_t> instIDs;
+        // Instance IDs were given (programs read them with
+        // optixGetInstanceId()); then the instance level must stay
+        bool userInstanceIDs = false;
         std::vector<Accel::SP> instanceBVHs;
 
         // Potentially store our own accessor here

@@ -34,7 +34,10 @@ namespace fake
         }
 
         if (initInstanceIDs)
+        {
             std::copy(initInstanceIDs, initInstanceIDs + numInstances, instIDs.data());
+            userInstanceIDs = true;
+        }
         else
         {
             for (std::size_t i = 0; i < numInstances; ++i)
@@ -138,7 +141,9 @@ namespace fake
 
     void InstanceGroup::optimizeBottomUp()
     {
-        if (instances.size() == 1)
+        // Patching the child's accessor in skips the instance level, and
+        // with it the instance ID
+        if (instances.size() == 1 && !userInstanceIDs)
         {
             static float I[12] = {
                 1.f, 0.f, 0.f,
