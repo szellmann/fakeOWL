@@ -388,6 +388,15 @@ owlGeomCreate(OWLContext  context,
 }
 
 OWL_API void
+owlGeomRelease(OWLGeom geometry)
+{
+    if (!geometry) return;
+    Geom* geom = (Geom*)geometry;
+    Context* ctx = geom->getContext();
+    ctx->releaseResource(geom);
+}
+
+OWL_API void
 owlGeomSetPrimCount(OWLGeom obj,
                     size_t  primCount)
 {
@@ -413,6 +422,15 @@ owlTrianglesGeomGroupCreate(OWLContext context,
 {
     Context* ctx = (Context*)context;
     return (OWLGroup)ctx->createTrianglesGeomGroup(numGeometries, initValues);
+}
+
+OWL_API void
+owlGroupRelease(OWLGroup group)
+{
+    if (!group) return;
+    Group* grp = (Group*)group;
+    Context* ctx = grp->getContext();
+    ctx->releaseResource(grp);
 }
 
 OWL_API OWLGroup
