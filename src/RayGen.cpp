@@ -29,6 +29,12 @@ namespace fake
     {
         FAKE_LOG_DBG << "Launching ray gen program with params: " << name << " (dims=" << dims << ')';
 
+        if (module == nullptr || module->handle == nullptr)
+        {
+            FAKE_LOG(fake::logging::Level::Error) << "Cannot launch ray gen program: " << name
+                                                  << " - its module could not be loaded (see the errors above)";
+            return;
+        }
         if (!isValid())
         {
             FAKE_LOG(fake::logging::Level::Error) << "Cannot launch ray gen program: " << name << " - forgot to call buildPrograms()?!";;
@@ -83,6 +89,12 @@ namespace fake
     {
         FAKE_LOG_DBG << "Launching ray gen program with params: " << name << " (w=" << w << ",h=" << h << ')';
 
+        if (module == nullptr || module->handle == nullptr)
+        {
+            FAKE_LOG(fake::logging::Level::Error) << "Cannot launch ray gen program: " << name
+                                                  << " - its module could not be loaded (see the errors above)";
+            return;
+        }
         if (!isValid())
         {
             FAKE_LOG(fake::logging::Level::Error) << "Cannot launch ray gen program: " << name << " - forgot to call buildPrograms()?!";;
