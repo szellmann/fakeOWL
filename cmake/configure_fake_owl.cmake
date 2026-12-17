@@ -47,16 +47,25 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
     endif()
     execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
 
+    # The headers the device code includes: from clang's dependency file
+    # (IMPLICIT_DEPENDS misses them, e.g. with -include)
+    set(depfileArgs IMPLICIT_DEPENDS CXX ${source})
+    set(depfileFlags)
+    if (CMAKE_VERSION VERSION_GREATER_EQUAL 3.20)
+        set(depfileArgs DEPFILE ${base}.d)
+        set(depfileFlags -MD -MF ${base}.d -MT ${base}.metallib)
+    endif()
+
     add_custom_command(
         OUTPUT ${base}.metallib
         COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++17 -O2 -fexceptions -fno-rtti -isysroot ${sdk}
                 -D__CUDA_ARCH__=${fakeOwlCudaArch} -DFAKE_OWL_DEVICE_IR ${defines} -include cuda_runtime.h
-                "-I$<JOIN:${includes},;-I>" -S -emit-llvm ${source} -o ${base}.ll
+                "-I$<JOIN:${includes},;-I>" ${depfileFlags} -S -emit-llvm ${source} -o ${base}.ll
         COMMAND ${airTool} ${base}.ll -o ${base}.air.ll --optix
         COMMAND xcrun -sdk macosx metal -c ${FAKE_OWL_METAL_TARGET} -Wno-override-module ${base}.air.ll -o ${base}.air
         COMMAND xcrun -sdk macosx metal ${FAKE_OWL_METAL_TARGET} ${FAKE_OWL_METAL_RUNTIME} ${base}.air -o ${base}.metallib
         DEPENDS ${source} ${airDepends} ${FAKE_OWL_METAL_RUNTIME}
-        IMPLICIT_DEPENDS CXX ${source}
+        ${depfileArgs}
         COMMENT "Compiling ${file} for Metal"
         COMMAND_EXPAND_LISTS
         VERBATIM
