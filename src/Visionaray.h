@@ -300,6 +300,52 @@ namespace visionaray
             return hr;
         }
 
+        // Triangles packed into SIMD bundles (wide BVHs). Without any-hit,
+        // the bundle's hits go to the traversal as they are, which picks
+        // the closest. With any-hit, each hit is accepted on its own,
+        // closest first
+        template <typename F, typename I,
+                  typename = std::enable_if_t<simd::is_simd_vector<F>::value>>
+        VSNRAY_FUNC auto operator()(const Ray& r, const basic_triangle<3, F, I>& tri)
+        {
+            auto hr = base(r, tri);
+
+            if constexpr (AnyHit)
+            {
+                constexpr int W = simd::num_elements<F>::value;
+
+                // t of the lanes still to be accepted, FLT_MAX for others
+                simd::aligned_array_t<F> t;
+                store(t, select(hr.hit, hr.t, F(FLT_MAX)));
+
+                alignas(64) float keep[W] = {};
+                while (!r.payload->terminated)
+                {
+                    int i = 0;
+                    for (int j = 1; j < W; ++j)
+                        if (t[j] < t[i])
+                            i = j;
+                    if (!(t[i] < r.payload->tmax))
+                        break;
+
+                    hit_record<Ray, primitive<unsigned>> hri;
+                    hri.t = t[i];
+                    hri.prim_id = simd::get(hr.prim_id, i);
+                    hri.geom_id = simd::get(hr.geom_id, i);
+                    hri.u = simd::get(hr.u, i);
+                    hri.v = simd::get(hr.v, i);
+                    t[i] = FLT_MAX;
+
+                    vec3 n = normals[normalsOffsets[hri.geom_id] + hri.prim_id];
+                    unsigned hitKind = dot(n, -r.dir) >= 0.f ? 0xFE : 0xFF;
+                    if (accept(r, hri, hitKind))
+                        keep[i] = 1.f;
+                }
+                hr.hit = hr.hit & (F(keep) > F(0.f));
+            }
+            return hr;
+        }
+
         VSNRAY_FUNC HitRecord operator()(const Ray& r, const UserGeomPrimitive& prim)
         {
             if (r.payload->terminated)
