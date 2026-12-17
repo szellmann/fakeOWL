@@ -576,7 +576,7 @@ namespace air
             size = (size + alignment - 1) / alignment * alignment;
             auto* gep = GetElementPtrInst::Create(Type::getInt8Ty(ctx), frame,
                                                   { ConstantInt::get(Type::getInt64Ty(ctx), size) },
-                                                  a->getName() + ".frame", a->getIterator());
+                                                  a->getName() + ".frame", a);
             a->replaceAllUsesWith(gep);
             a->eraseFromParent();
             size += bytes->getFixedValue();
@@ -589,7 +589,7 @@ namespace air
                     "fakeOwlFramePop", FunctionType::get(Type::getVoidTy(ctx), { Type::getInt32Ty(ctx) }, false));
             for (BasicBlock& bb : f)
                 if (auto* ret = dyn_cast<ReturnInst>(bb.getTerminator()))
-                    CallInst::Create(pop, { ConstantInt::get(Type::getInt32Ty(ctx), size) }, "", ret->getIterator());
+                    CallInst::Create(pop, { ConstantInt::get(Type::getInt32Ty(ctx), size) }, "", ret);
         }
         return size;
     }
