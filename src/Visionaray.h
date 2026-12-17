@@ -532,13 +532,19 @@ namespace visionaray
 
     static __forceinline__ HitRecord intersect(Ray r, const GroupBVH::Reference::Instance& bvh);
 
-    // Closest hit in a (wide) geometry BVH. Returns IDs, t and
-    // barycentrics only, as Visionaray's wide traversal does.
+    // The hit in a (wide) geometry BVH: the first one accepted for rays
+    // with OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT (the levels above skip
+    // the remaining instances once the ray is terminated), else the
+    // closest. Returns IDs, t and barycentrics only, as Visionaray's
+    // wide traversal does.
     template <typename BVHRef, typename Intersector>
     static __forceinline__ hit_record<Ray, primitive<unsigned>> traverseGeomBVH(
             const Ray& r, const BVHRef& ref, Intersector& isect)
     {
-        return intersect_ray1_bvhN<detail::ClosestHit>(r, ref, isect);
+        if (r.payload->rayFlags & OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT)
+            return intersect_ray1_bvhN<detail::AnyHit>(r, ref, isect);
+        else
+            return intersect_ray1_bvhN<detail::ClosestHit>(r, ref, isect);
     }
 
     // Fills in what the geometry BVH traversal does not return. r is the
