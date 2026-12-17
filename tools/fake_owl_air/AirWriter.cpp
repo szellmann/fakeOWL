@@ -340,11 +340,13 @@ namespace air
                 declarations[name] = s;
             }
 
-            // llvm.vector.reduce.{add,mul,and,or,xor} on integer vectors,
-            // as a chain of scalar operations
+            // llvm.vector.reduce.{add,mul,and,or,xor,umin,umax,smin,smax}
+            // on integer vectors, as a chain of scalar operations (min and
+            // max: compare and select)
             bool vectorReduce(const IntrinsicInst& ii, const std::string& v)
             {
                 const char* op = nullptr;
+                const char* cmp = nullptr;
                 switch (ii.getIntrinsicID())
                 {
                 case Intrinsic::vector_reduce_add: op = "add"; break;
@@ -352,6 +354,10 @@ namespace air
                 case Intrinsic::vector_reduce_and: op = "and"; break;
                 case Intrinsic::vector_reduce_or:  op = "or"; break;
                 case Intrinsic::vector_reduce_xor: op = "xor"; break;
+                case Intrinsic::vector_reduce_umin: cmp = "ult"; break;
+                case Intrinsic::vector_reduce_umax: cmp = "ugt"; break;
+                case Intrinsic::vector_reduce_smin: cmp = "slt"; break;
+                case Intrinsic::vector_reduce_smax: cmp = "sgt"; break;
                 default: return false;
                 }
                 const Value* vec = ii.getArgOperand(0);
@@ -368,7 +374,14 @@ namespace air
                     if (i > 0)
                     {
                         std::string r = last ? v : temp();
-                        line(r + " = " + op + " " + et + " " + acc + ", " + e);
+                        if (cmp)
+                        {
+                            std::string c = temp();
+                            line(c + " = icmp " + cmp + " " + et + " " + acc + ", " + e);
+                            line(r + " = select i1 " + c + ", " + et + " " + acc + ", " + et + " " + e);
+                        }
+                        else
+                            line(r + " = " + op + " " + et + " " + acc + ", " + e);
                         e = r;
                     }
                     acc = e;
@@ -460,7 +473,8 @@ namespace air
                 }
 
                 std::vector<std::string> args, params;
-                if (isRuntime(name))
+                // the runtime's functions and kept ones get the state
+                if (isRuntime(name) || !callee->isDeclaration())
                 {
                     args.push_back(ptrType(SpaceThread) + " %state");
                     params.push_back(ptrType(SpaceThread));
@@ -471,7 +485,8 @@ namespace air
                     args.push_back(typed(a));
                     params.push_back(type(a->getType(), spaceOf(a)));
                 }
-                declare(name, ci.getType(), params, pure);
+                if (callee->isDeclaration())
+                    declare(name, ci.getType(), params, pure);
 
                 std::string s = ci.getType()->isVoidTy() ? "" : v + " = ";
                 s += "call " + fastMath(ci) + type(ci.getType(), spaceOf(&ci)) + " @" + quoted(name) + "(";
@@ -727,7 +742,7 @@ namespace air
                 body.clear();
                 nextTemp = 0;
                 unsigned n = 0;
-                std::string header = "define " + type(f.getReturnType()) + " @" + quoted(f.getName()) + "(";
+                std::string header = "define " + type(f.getReturnType(), spaceOf(&f)) + " @" + quoted(f.getName()) + "(";
                 if (options.passState)
                 {
                     header += ptrType(SpaceThread) + " %state";
@@ -739,7 +754,8 @@ namespace air
                     header += (n ? ", " : "") + type(a.getType(), spaceOf(&a)) + " " + names[&a];
                     ++n;
                 }
-                header += ") #0 {\n";
+                // kept functions stay functions on the GPU, too
+                header += f.hasFnAttribute(KeptAttribute) ? ") #2 {\n" : ") #0 {\n";
                 n = 0;
                 for (BasicBlock& bb : f)
                 {
@@ -851,7 +867,12 @@ namespace air
             {
                 if (e.name.find("__boundsFunc__") == 0)
                     continue;
-                std::string name = "fakeOwlVisible_" + options.moduleTag + "_" + e.name;
+                // ..._<frame size>_<program>: the host sizes the
+                // per-thread stacks of frames with it
+                std::string frame = "0";
+                if (Function* f = module.getFunction(e.name); f && f->hasFnAttribute("fake-owl-frame"))
+                    frame = f->getFnAttribute("fake-owl-frame").getValueAsString().str();
+                std::string name = "fakeOwlVisible_" + options.moduleTag + "_" + frame + "_" + e.name;
                 out << "define void @" << quoted(name) << "(" << state << ") #0 {\n"
                     << "entry:\n  call void @" << quoted(e.name) << "(" << state << ")\n  ret void\n}\n\n";
                 visible.push_back(name);
@@ -862,7 +883,8 @@ namespace air
             out << decl << "\n";
 
         out << "\nattributes #0 = { nounwind }\n";
-        out << "attributes #1 = { nounwind readnone }\n\n";
+        out << "attributes #1 = { nounwind readnone }\n";
+        out << "attributes #2 = { nounwind noinline }\n\n";
         out << "!llvm.module.flags = !{!0}\n"
                "!air.version = !{!1}\n"
                "!air.language_version = !{!2}\n"

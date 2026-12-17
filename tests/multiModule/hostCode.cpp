@@ -103,9 +103,10 @@ int main()
                 const float r = std::sqrt((p.x - center.x) * (p.x - center.x) + p.y * p.y);
                 if (std::fabs(r - radius) < .05f)
                     continue; // the silhouette
-                uint32_t expected = p.x > 0.f && p.y > 0.f ? ValueMiss : ValueTriangles;
+                // value | hits << 8
+                uint32_t expected = p.x > 0.f && p.y > 0.f ? ValueMiss : ValueTriangles | 1 << 8;
                 if (r < radius)
-                    expected = ValueSphere + ValueTriangles;
+                    expected = (ValueSphere + ValueTriangles) | 2 << 8;
                 const uint32_t value = pixels[y * size.x + x];
                 if (value != expected && failed++ < 10)
                     printf("frame %d, pixel (%d,%d): %#x, expected %#x\n", frame, x, y, value, expected);

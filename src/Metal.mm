@@ -195,12 +195,22 @@ namespace fake
                 id<MTLLibrary> library;
                 id<MTLComputePipelineState> pipeline;
                 id<MTLComputePipelineState> boundsPipeline;
-                // For launches that trace nested instance groups; made
-                // when first needed
-                id<MTLComputePipelineState> nestedPipeline;
-                // Name of the visible function of each program, by
-                // program id (see fake_owl_air)
-                std::map<uint32_t, std::string> visible;
+                // For launches that trace nested instance groups, or whose
+                // programs use frames (see FrameArgs), by PipelineFlags;
+                // made when first needed
+                std::map<int, id<MTLComputePipelineState>> pipelines;
+                // The visible function of each program and the size of its
+                // frame, by program id (see fake_owl_air)
+                struct Visible
+                {
+                    std::string name;
+                    uint32_t frame;
+                };
+                std::map<uint32_t, Visible> visible;
+                // Levels of program calls that a launch of the module's ray
+                // generation programs gets stack space for: raised when a
+                // stack overflows
+                uint32_t frameDepth = 2;
                 // For launches of the module's ray generation programs
                 // with programs of other modules; by the visible functions
                 // of their programs (and whether nested); made when first
@@ -979,21 +989,25 @@ namespace fake
             return storage;
         }
 
-        MTLFunctionConstantValues* functionConstants(bool nested, bool crossModule)
+        enum PipelineFlags { PfNested = 1, PfFrames = 2 };
+
+        MTLFunctionConstantValues* functionConstants(int flags, bool crossModule)
         {
+            bool nested = flags & PfNested, frames = flags & PfFrames;
             MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
             [constants setConstantValue:&nested type:MTLDataTypeBool atIndex:0];
             [constants setConstantValue:&crossModule type:MTLDataTypeBool atIndex:1];
+            [constants setConstantValue:&frames type:MTLDataTypeBool atIndex:2];
             return constants;
         }
 
         // linked: visible functions of programs (cross-module launches)
-        id<MTLComputePipelineState> makePipeline(id<MTLLibrary> library, NSString* name, bool nested,
+        id<MTLComputePipelineState> makePipeline(id<MTLLibrary> library, NSString* name, int flags,
                                                  const std::string& path,
                                                  NSArray<id<MTLFunction>>* linked = nil)
         {
             NSError* error = nil;
-            MTLFunctionConstantValues* constants = functionConstants(nested, linked != nil);
+            MTLFunctionConstantValues* constants = functionConstants(flags, linked != nil);
             id<MTLFunction> function = [library newFunctionWithName:name constantValues:constants error:&error];
             id<MTLComputePipelineState> pipeline = nil;
             // Recursive programs (tracing from closest-hit) need a call
@@ -1039,31 +1053,58 @@ namespace fake
                     return nullptr;
                 }
 
-                id<MTLComputePipelineState> launch = makePipeline(library, @"fakeOwlLaunch", false, path);
-                id<MTLComputePipelineState> bounds = makePipeline(library, @"fakeOwlBounds", false, path);
+                id<MTLComputePipelineState> launch = makePipeline(library, @"fakeOwlLaunch", 0, path);
+                id<MTLComputePipelineState> bounds = makePipeline(library, @"fakeOwlBounds", 0, path);
                 if (launch == nil || bounds == nil)
                     return nullptr;
-                ModuleData* md = new ModuleData{ path, library, launch, bounds, nil };
-                // fakeOwlVisible_<tag>_<program>
+                ModuleData* md = new ModuleData{ path, library, launch, bounds };
+                // fakeOwlVisible_<tag>_<frame size>_<program>
                 for (NSString* name in library.functionNames)
                 {
                     std::string n = name.UTF8String;
                     static const std::string prefix = "fakeOwlVisible_";
                     size_t tagEnd = n.find('_', prefix.size());
-                    if (n.compare(0, prefix.size(), prefix) == 0 && tagEnd != std::string::npos)
-                        md->visible[programId(n.substr(tagEnd + 1))] = n;
+                    size_t frameEnd = tagEnd != std::string::npos ? n.find('_', tagEnd + 1) : tagEnd;
+                    if (n.compare(0, prefix.size(), prefix) == 0 && frameEnd != std::string::npos)
+                        md->visible[programId(n.substr(frameEnd + 1))]
+                                = { n, uint32_t(std::stoul(n.substr(tagEnd + 1, frameEnd - tagEnd - 1))) };
                 }
                 return md;
             }
+        }
+
+        // Frame stacks (see FrameArgs): at most this many bytes, launches
+        // with more threads run in tiles
+        constexpr uint64_t MaxStackBytes = 256ull << 20;
+
+        // Shared by all launches (one at a time), made larger as needed
+        id<MTLBuffer> stackBuffer(uint64_t size)
+        {
+            static id<MTLBuffer> buffer = nil;
+            if (buffer == nil || buffer.length < size)
+            {
+                buffer = [device() newBufferWithLength:std::max<uint64_t>(size, 16)
+                                               options:MTLResourceStorageModePrivate];
+                if (buffer == nil)
+                    FAKE_LOG(fake::logging::Level::Error) << "Metal backend: could not allocate "
+                                                          << size << " bytes of frame stacks";
+            }
+            return buffer;
+        }
+
+        id<MTLBuffer> stackOverflowFlag()
+        {
+            static id<MTLBuffer> flag = [device() newBufferWithLength:16 options:MTLResourceStorageModeShared];
+            return flag;
         }
 
         // The pipeline of a launch of md's ray generation program with
         // programs of other modules: programs[i] gets table index i + 1
         // (0: none)
         const CrossModulePipeline* crossModulePipeline(ModuleData* md, const std::vector<const Program*>& programs,
-                                                       bool nested)
+                                                       int flags)
         {
-            std::string key = nested ? "nested" : "";
+            std::string key = std::to_string(flags);
             std::vector<std::string> names;
             for (const Program* p : programs)
             {
@@ -1073,7 +1114,7 @@ namespace fake
                 {
                     auto v = pmd->visible.find(programId(p));
                     if (v != pmd->visible.end())
-                        name = v->second;
+                        name = v->second.name;
                 }
                 if (name.empty())
                 {
@@ -1102,7 +1143,7 @@ namespace fake
                     NSError* error = nil;
                     ModuleData* pmd = (ModuleData*)programs[i]->module->handle;
                     f = [pmd->library newFunctionWithName:@(names[i].c_str())
-                                           constantValues:functionConstants(nested, true)
+                                           constantValues:functionConstants(flags, true)
                                                     error:&error];
                     if (f == nil)
                     {
@@ -1115,7 +1156,7 @@ namespace fake
                 }
                 functions.push_back(f);
             }
-            cmp.pipeline = makePipeline(md->library, @"fakeOwlLaunch", nested, md->path, linked);
+            cmp.pipeline = makePipeline(md->library, @"fakeOwlLaunch", flags, md->path, linked);
             if (cmp.pipeline == nil)
                 return nullptr;
             MTLVisibleFunctionTableDescriptor* desc = [MTLVisibleFunctionTableDescriptor new];
@@ -1145,6 +1186,7 @@ namespace fake
                 // Program ids are written last: ids (see fake_owl_air) if
                 // all programs are the ray generation program's module's,
                 // indices into a table of their visible functions otherwise
+                // (but the ray generation program's)
                 std::vector<std::pair<size_t, const Program*>> programAt;
                 auto useProgram = [&](size_t offset, const Program* program)
                 {
@@ -1153,9 +1195,9 @@ namespace fake
                 };
 
                 size_t launchOffset = data.add(nullptr, sizeof(MetalLaunch));
-                useProgram(launchOffset + offsetof(MetalLaunch, rayGen.programId), rayGen);
                 {
                     MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
+                    launch.rayGen.programId = programId(rayGen); // always by id (see MetalLaunch::programs)
                     launch.launchDims[0] = uint32_t(w);
                     launch.launchDims[1] = uint32_t(h);
                 }
@@ -1302,6 +1344,37 @@ namespace fake
 
                 bool crossModule = std::any_of(programAt.begin(), programAt.end(),
                                                [&](const auto& pa) { return pa.second->module != module; });
+
+                // Frames: a stack per thread for the ray generation
+                // program's frame and frameDepth levels of other programs'
+                // (any-hit runs during intersection: two frames a level)
+                auto frameOf = [](const Program* program) -> uint32_t
+                {
+                    ModuleData* pmd = program->module != nullptr ? (ModuleData*)program->module->handle : nullptr;
+                    if (pmd == nullptr)
+                        return 0;
+                    auto v = pmd->visible.find(programId(program));
+                    return v != pmd->visible.end() ? v->second.frame : 0;
+                };
+                uint32_t rayGenFrame = frameOf(rayGen), maxFrame = 0;
+                for (const auto& [offset, program] : programAt)
+                    maxFrame = std::max(maxFrame, frameOf(program));
+                uint32_t stackSize = rayGenFrame + md->frameDepth * 2 * maxFrame;
+                bool frames = stackSize != 0;
+                int flags = (nested ? PfNested : 0) | (frames ? PfFrames : 0);
+                // Tiles of rows whose stacks fit into the stack buffer
+                uint32_t tileRows = uint32_t(h);
+                id<MTLBuffer> stack = nil;
+                if (frames)
+                {
+                    tileRows = uint32_t(std::clamp<uint64_t>(MaxStackBytes / (uint64_t(w) * stackSize), 1, h));
+                    stack = stackBuffer(uint64_t(w) * tileRows * stackSize);
+                    if (stack == nil)
+                        return;
+                    data.at<MetalLaunch>(launchOffset).stackGpuStart = stack.gpuAddress;
+                    data.at<MetalLaunch>(launchOffset).stackGpuSize = stack.length;
+                }
+
                 const CrossModulePipeline* cmp = nullptr;
                 if (crossModule)
                 {
@@ -1316,7 +1389,7 @@ namespace fake
                                                       : programId(a) < programId(b);
                     });
                     programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
-                    cmp = crossModulePipeline(md, programs, nested);
+                    cmp = crossModulePipeline(md, programs, flags);
                     if (cmp == nullptr)
                         return;
                     for (const auto& [offset, program] : programAt)
@@ -1337,12 +1410,14 @@ namespace fake
                 id<MTLComputePipelineState> pipeline = md->pipeline;
                 if (cmp != nullptr)
                     pipeline = cmp->pipeline;
-                else if (nested)
+                else if (flags != 0)
                 {
-                    if (md->nestedPipeline == nil)
-                        md->nestedPipeline = makePipeline(md->library, @"fakeOwlLaunch", true, md->path);
-                    if (md->nestedPipeline != nil)
-                        pipeline = md->nestedPipeline;
+                    id<MTLComputePipelineState>& p = md->pipelines[flags];
+                    if (p == nil)
+                        p = makePipeline(md->library, @"fakeOwlLaunch", flags, md->path);
+                    if (p == nil)
+                        return;
+                    pipeline = p;
                 }
                 [encoder setComputePipelineState:pipeline];
                 [encoder setBuffer:buffer offset:launchOffset atIndex:0];
@@ -1355,11 +1430,39 @@ namespace fake
                     [encoder useResource:t usage:MTLResourceUsageRead];
                 Heap::get().use(encoder);
                 [encoder useResource:log usage:MTLResourceUsageRead | MTLResourceUsageWrite];
-                [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), NSUInteger(h), 1)
-                   threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                if (!frames)
+                {
+                    [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), NSUInteger(h), 1)
+                       threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                }
+                else
+                {
+                    id<MTLBuffer> overflow = stackOverflowFlag();
+                    *(uint32_t*)overflow.contents = 0;
+                    [encoder useResource:stack usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                    [encoder useResource:overflow usage:MTLResourceUsageWrite];
+                    // The encoder runs the tiles one after the other (they
+                    // share the stacks)
+                    for (uint32_t y = 0; y < uint32_t(h); y += tileRows)
+                    {
+                        FrameArgs args = { stack.gpuAddress, overflow.gpuAddress, { 0, y }, stackSize, 0 };
+                        [encoder setBytes:&args length:sizeof(args) atIndex:1];
+                        if (y != 0)
+                            [encoder memoryBarrierWithResources:&stack count:1];
+                        [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), std::min<NSUInteger>(tileRows, h - y), 1)
+                           threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    }
+                }
                 [encoder endEncoding];
                 if (waitFor(commands, "launch"))
                     printLog(log);
+                if (frames && *(uint32_t*)stackOverflowFlag().contents != 0)
+                {
+                    md->frameDepth = std::min(md->frameDepth * 2, 64u);
+                    FAKE_LOG(fake::logging::Level::Error) << "Metal backend: a frame stack overflowed, results of "
+                            "this launch are wrong; next launches of " << md->path << " get stacks for "
+                            << md->frameDepth << " levels of program calls";
+                }
             }
         }
     } // metal

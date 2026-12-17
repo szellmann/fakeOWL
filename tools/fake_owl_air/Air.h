@@ -43,12 +43,19 @@ namespace air
         bool passState = false;
         std::string runtimePrefix = "fakeOwl";
         // OptiX programs: each also gets a visible function, named
-        // fakeOwlVisible_<moduleTag>_<program>, that launches whose
+        // fakeOwlVisible_<moduleTag>_<frame size>_<program> (frame: see
+        // moveEscapingAllocas() in Prepare.cpp), that launches whose
         // programs come from several modules call through a visible
         // function table (the tag keeps the names of different modules
         // apart: Metal links functions of one name only once)
         std::string moduleTag;
     };
+
+    // Function attribute of the functions that are not inlined into the
+    // entries (Prepare.cpp: keptFunctions()); they get the state as first
+    // parameter as well, and a version per combination of address spaces
+    // of their pointer parameters (AddressSpaces.cpp)
+    inline constexpr const char* KeptAttribute = "fake-owl-kept";
 
     // Id of an OptiX program (FNV-1a of its name, e.g. __miss__miss); the
     // runtime calls programs by id through fakeOwlCall<Kind>(state, id)

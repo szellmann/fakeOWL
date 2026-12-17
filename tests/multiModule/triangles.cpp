@@ -9,7 +9,9 @@ using namespace owl;
 
 OPTIX_CLOSEST_HIT_PROGRAM(triangles)()
 {
-    owl::getPRD<PerRayData>().value = ValueTriangles;
+    PerRayData &prd = owl::getPRD<PerRayData>();
+    prd.value = ValueTriangles;
+    ++*prd.hits;
 }
 
 // Cuts away the quadrant x > 0, y > 0

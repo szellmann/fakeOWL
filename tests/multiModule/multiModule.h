@@ -4,7 +4,8 @@
 // A launch whose programs come from three modules: ray generation and miss
 // (rayGen.cpp), a user geometry sphere whose closest-hit program traces a
 // ray of its own (sphere.cpp), and triangles with closest-hit and any-hit
-// programs (triangles.cpp)
+// programs (triangles.cpp). Closest-hit programs count the hits through a
+// pointer to a stack variable of ray generation, in the per-ray data
 
 #pragma once
 
@@ -22,6 +23,7 @@ enum : uint32_t
 struct PerRayData
 {
     uint32_t value;
+    uint32_t *hits;
 };
 
 struct RayGenData

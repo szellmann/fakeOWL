@@ -1,7 +1,9 @@
 // Copyright 2026 Stefan Zellmann
 // SPDX-License-Identifier: Apache-2.0
 
+#include <functional>
 #include <map>
+#include <optional>
 #include <set>
 
 #include <llvm/ADT/PostOrderIterator.h>
@@ -24,6 +26,10 @@ using namespace llvm;
 
 namespace air
 {
+    // keptFunctions(): instructions (with what a function calls)
+    static const uint64_t MinKeptSize = 200;
+    static const uint64_t MinKeptSavings = 5000;
+
     // Instructions using constant expressions get them as instructions:
     // the writer then only deals with plain operands
     static void expandConstantExprs(Function& f)
@@ -166,6 +172,131 @@ namespace air
         call.replaceAllUsesWith(result);
         call.eraseFromParent();
         return true;
+    }
+
+    // Bitcasts between vectors of i1 and integers (SIMD code's masks:
+    // movemask), which Metal's GPU compiler can't legalize, as element
+    // operations; freezes of masks are dropped
+    static void expandMaskBitcasts(Function& f)
+    {
+        for (BasicBlock& bb : f)
+            for (Instruction& inst : make_early_inc_range(bb))
+            {
+                // Freezes of masks, which it can't legalize either: the
+                // mask as it is
+                if (auto* fr = dyn_cast<FreezeInst>(&inst))
+                {
+                    if (auto* vt = dyn_cast<FixedVectorType>(fr->getType()); vt && vt->getElementType()->isIntegerTy(1))
+                    {
+                        fr->replaceAllUsesWith(fr->getOperand(0));
+                        fr->eraseFromParent();
+                    }
+                    continue;
+                }
+                auto* bc = dyn_cast<BitCastInst>(&inst);
+                if (!bc)
+                    continue;
+                Type* from = bc->getSrcTy();
+                Type* to = bc->getDestTy();
+                IRBuilder<> b(bc);
+                if (auto* vt = dyn_cast<FixedVectorType>(from);
+                    vt && vt->getElementType()->isIntegerTy(1) && to->isIntegerTy())
+                {
+                    // <N x i1> -> iN: bit i is element i
+                    Value* r = ConstantInt::get(to, 0);
+                    for (unsigned i = 0; i < vt->getNumElements(); ++i)
+                    {
+                        Value* e = b.CreateZExt(b.CreateExtractElement(bc->getOperand(0), uint64_t(i)), to);
+                        r = b.CreateOr(r, i ? b.CreateShl(e, i) : e);
+                    }
+                    bc->replaceAllUsesWith(r);
+                    bc->eraseFromParent();
+                }
+                else if (auto* vt = dyn_cast<FixedVectorType>(to);
+                         vt && vt->getElementType()->isIntegerTy(1) && from->isIntegerTy())
+                {
+                    // iN -> <N x i1>
+                    Value* r = PoisonValue::get(vt);
+                    for (unsigned i = 0; i < vt->getNumElements(); ++i)
+                    {
+                        Value* bit = b.CreateTrunc(i ? b.CreateLShr(bc->getOperand(0), i) : bc->getOperand(0),
+                                                   b.getInt1Ty());
+                        r = b.CreateInsertElement(r, bit, uint64_t(i));
+                    }
+                    bc->replaceAllUsesWith(r);
+                    bc->eraseFromParent();
+                }
+            }
+    }
+
+    // 128-bit vectors as i128 (what the optimizer makes of copying parts
+    // of vectors: bitcast to i128, lshr, trunc), which Metal's GPU
+    // compiler can't legalize, as extracts of 32-bit elements. Supports
+    // shifts by multiples of 32 and truncations; reports anything else.
+    static void expandWideBitcasts(Function& f, Diagnostics& diag)
+    {
+        std::vector<BitCastInst*> casts;
+        for (BasicBlock& bb : f)
+            for (Instruction& inst : bb)
+                if (auto* bc = dyn_cast<BitCastInst>(&inst);
+                    bc && bc->getDestTy()->isIntegerTy(128) && bc->getSrcTy()->isVectorTy())
+                    casts.push_back(bc);
+        for (BitCastInst* bc : casts)
+        {
+            IRBuilder<> b(bc->getNextNode());
+            Value* words = b.CreateBitCast(bc->getOperand(0), FixedVectorType::get(b.getInt32Ty(), 4));
+            // The bits [offset, offset + width) of the i128, width <= 64
+            auto bits = [&](IRBuilder<>& at, unsigned offset, IntegerType* t) -> Value*
+            {
+                unsigned word = offset / 32;
+                Value* lo = at.CreateExtractElement(words, uint64_t(word));
+                if (t->getBitWidth() <= 32)
+                    return t->getBitWidth() == 32 ? lo : at.CreateTrunc(lo, t);
+                Value* r = at.CreateZExt(lo, t);
+                if (word + 1 < 4)
+                {
+                    Value* hi = at.CreateZExt(at.CreateExtractElement(words, uint64_t(word + 1)), t);
+                    r = at.CreateOr(r, at.CreateShl(hi, 32));
+                }
+                return r;
+            };
+            std::function<bool(Instruction*, unsigned)> expand = [&](Instruction* v, unsigned offset) -> bool
+            {
+                for (User* u : make_early_inc_range(v->users()))
+                {
+                    auto* inst = cast<Instruction>(u);
+                    IRBuilder<> at(inst);
+                    if (auto* tr = dyn_cast<TruncInst>(inst); tr && tr->getDestTy()->getIntegerBitWidth() <= 64)
+                    {
+                        tr->replaceAllUsesWith(bits(at, offset, cast<IntegerType>(tr->getDestTy())));
+                        tr->eraseFromParent();
+                    }
+                    else if (auto* sh = dyn_cast<BinaryOperator>(inst); sh && sh->getOpcode() == Instruction::LShr
+                             && isa<ConstantInt>(sh->getOperand(1)) && sh->getOperand(0) == v
+                             && cast<ConstantInt>(sh->getOperand(1))->getZExtValue() % 32 == 0)
+                    {
+                        if (!expand(sh, offset + unsigned(cast<ConstantInt>(sh->getOperand(1))->getZExtValue())))
+                            return false;
+                        if (sh->use_empty())
+                            sh->eraseFromParent();
+                    }
+                    else
+                        return false;
+                }
+                return true;
+            };
+            if (!expand(bc, 0))
+            {
+                std::string text;
+                raw_string_ostream os(text);
+                bc->print(os);
+                diag.error("unsupported use of a 128-bit integer (" + f.getName().str() + "):" + os.str());
+                continue;
+            }
+            bc->eraseFromParent();
+            if (auto* w = dyn_cast<Instruction>(words); w && w->use_empty())
+                w->eraseFromParent();
+        }
     }
 
     // Intrinsics that only carry information for the optimizer
@@ -335,6 +466,155 @@ namespace air
                 }
     }
 
+    // Pointers to stack variables that are stored in memory: OptiX device
+    // code may do that (e.g. per-ray data that points to more per-ray
+    // data, read by other programs), Metal can't (it has no generic
+    // pointers, and pointers loaded from memory are device pointers, see
+    // AddressSpaces.cpp). Such variables, and those that are mixed with
+    // device pointers (phis, selects), are moved into a frame in device
+    // memory that the runtime gives each program call (fakeOwlFrame(size),
+    // on a per-thread stack); returns the frame's size (0: none)
+    //
+    // escaping: per kept function, the parameters whose pointers must be
+    // device pointers (it stores them); f's are added. Kept functions free
+    // their frames when they return (fakeOwlFramePop(size)).
+    static uint64_t moveEscapingAllocas(Function& f, std::map<Function*, std::set<unsigned>>& escaping,
+                                        Diagnostics& diag)
+    {
+        // Pointers that are the same pointer, or derived from each other
+        std::map<Value*, Value*> parent;
+        std::function<Value*(Value*)> find = [&](Value* v) -> Value*
+        {
+            auto it = parent.find(v);
+            if (it == parent.end() || it->second == v)
+                return v;
+            return it->second = find(it->second);
+        };
+        auto unite = [&](Value* a, Value* b)
+        {
+            if (isa<Constant>(b)) // null, undef: any space
+                return;
+            parent.emplace(a, a);
+            parent.emplace(b, b);
+            a = find(a);
+            b = find(b);
+            if (a != b)
+                parent[a] = b;
+        };
+        for (BasicBlock& bb : f)
+            for (Instruction& inst : bb)
+            {
+                if (!inst.getType()->isPointerTy())
+                    continue;
+                if (auto* gep = dyn_cast<GetElementPtrInst>(&inst))
+                    unite(&inst, gep->getPointerOperand());
+                else if (isa<BitCastInst>(inst) || isa<FreezeInst>(inst) || isa<AddrSpaceCastInst>(inst))
+                    unite(&inst, inst.getOperand(0));
+                else if (auto* sel = dyn_cast<SelectInst>(&inst))
+                {
+                    unite(&inst, sel->getTrueValue());
+                    unite(&inst, sel->getFalseValue());
+                }
+                else if (auto* phi = dyn_cast<PHINode>(&inst))
+                    for (Value* in : phi->incoming_values())
+                        unite(&inst, in);
+            }
+
+        // Classes whose pointers must be device pointers
+        std::set<Value*> device;
+        for (BasicBlock& bb : f)
+            for (Instruction& inst : bb)
+            {
+                if (auto* store = dyn_cast<StoreInst>(&inst))
+                {
+                    Value* v = store->getValueOperand();
+                    if (v->getType()->isPointerTy() && !isa<Constant>(v))
+                        device.insert(find(v));
+                    continue;
+                }
+                auto* call = dyn_cast<CallBase>(&inst);
+                Function* callee = call ? call->getCalledFunction() : nullptr;
+                if (callee && !callee->isDeclaration())
+                {
+                    // kept functions: arguments they store
+                    for (unsigned i : escaping[callee])
+                        if (i < call->arg_size() && !isa<Constant>(call->getArgOperand(i)))
+                            device.insert(find(call->getArgOperand(i)));
+                }
+                else if (inst.getType()->isPointerTy() && (isa<LoadInst>(inst) || call))
+                    device.insert(find(&inst));
+            }
+        for (Argument& a : f.args())
+            if (a.getType()->isPointerTy() && device.count(find(&a)))
+                escaping[&f].insert(a.getArgNo());
+
+        std::vector<AllocaInst*> moved;
+        for (BasicBlock& bb : f)
+            for (Instruction& inst : bb)
+                if (auto* a = dyn_cast<AllocaInst>(&inst); a && device.count(find(a)))
+                    moved.push_back(a);
+        if (moved.empty())
+            return 0;
+
+        const DataLayout& dl = f.getParent()->getDataLayout();
+        LLVMContext& ctx = f.getContext();
+        PointerType* ptr = PointerType::get(ctx, 0);
+        FunctionCallee frameFn = f.getParent()->getOrInsertFunction(
+                "fakeOwlFrame", FunctionType::get(ptr, { Type::getInt32Ty(ctx) }, false));
+        CallInst* frame = CallInst::Create(frameFn, { ConstantInt::get(Type::getInt32Ty(ctx), 0) }, "frame",
+                                           &*f.getEntryBlock().getFirstInsertionPt());
+        uint64_t size = 0;
+        for (AllocaInst* a : moved)
+        {
+            std::optional<TypeSize> bytes = a->getAllocationSize(dl);
+            if (!bytes || bytes->isScalable())
+            {
+                diag.error("a stack variable of dynamic size is stored in memory (" + f.getName().str() + ")");
+                continue;
+            }
+            uint64_t alignment = std::min<uint64_t>(a->getAlign().value(), 16);
+            size = (size + alignment - 1) / alignment * alignment;
+            auto* gep = GetElementPtrInst::Create(Type::getInt8Ty(ctx), frame,
+                                                  { ConstantInt::get(Type::getInt64Ty(ctx), size) },
+                                                  a->getName() + ".frame", a->getIterator());
+            a->replaceAllUsesWith(gep);
+            a->eraseFromParent();
+            size += bytes->getFixedValue();
+        }
+        size = (size + 15) / 16 * 16;
+        frame->setArgOperand(0, ConstantInt::get(Type::getInt32Ty(ctx), size));
+        if (f.hasFnAttribute(KeptAttribute))
+        {
+            FunctionCallee pop = f.getParent()->getOrInsertFunction(
+                    "fakeOwlFramePop", FunctionType::get(Type::getVoidTy(ctx), { Type::getInt32Ty(ctx) }, false));
+            for (BasicBlock& bb : f)
+                if (auto* ret = dyn_cast<ReturnInst>(bb.getTerminator()))
+                    CallInst::Create(pop, { ConstantInt::get(Type::getInt32Ty(ctx), size) }, "", ret->getIterator());
+        }
+        return size;
+    }
+
+    // The functions of names, each after the functions it calls
+    static std::vector<Function*> calleesFirst(Module& module, const std::set<std::string>& names)
+    {
+        std::vector<Function*> order;
+        std::set<Function*> visited;
+        std::function<void(Function*)> post = [&](Function* f)
+        {
+            if (!visited.insert(f).second)
+                return;
+            for (BasicBlock& bb : *f)
+                for (Instruction& inst : bb)
+                    if (auto* call = dyn_cast<CallBase>(&inst))
+                        if (Function* callee = call->getCalledFunction(); callee && !callee->isDeclaration())
+                            post(callee);
+            order.push_back(f);
+        };
+        for (const std::string& name : names)
+            post(module.getFunction(name));
+        return order;
+    }
+
     // Metal GPUs have no doubles: double arithmetic (mostly from double
     // literals: x * 0.5) is done in float. Doubles in memory are not
     // supported.
@@ -346,22 +626,47 @@ namespace air
         std::map<Value*, Value*> demoted;
         std::vector<std::pair<PHINode*, PHINode*>> phis;
 
-        auto isDouble = [](Type* t) { return t->isDoubleTy(); };
+        // Scalars and vectors
+        auto isDouble = [](Type* t) { return t->getScalarType()->isDoubleTy(); };
+        auto floatType = [&](Type* t) -> Type*
+        {
+            if (auto* vt = dyn_cast<FixedVectorType>(t))
+                return FixedVectorType::get(f32, vt->getNumElements());
+            return f32;
+        };
+        auto isFloat = [](Type* t) { return t->getScalarType()->isFloatTy(); };
         auto value = [&](Value* v) -> Value*
         {
             if (!isDouble(v->getType()))
                 return v;
-            if (auto* c = dyn_cast<ConstantFP>(v))
+            auto demote = [&](ConstantFP* c) -> Constant*
             {
                 APFloat a = c->getValueAPF();
                 bool lost;
                 a.convert(APFloat::IEEEsingle(), APFloat::rmNearestTiesToEven, &lost);
-                return ConstantFP::get(ctx, a);
-            }
+                return ConstantFP::get(floatType(c->getType()), a); // splats stay splats
+            };
+            if (auto* c = dyn_cast<ConstantFP>(v))
+                return demote(c);
             if (isa<PoisonValue>(v))
-                return PoisonValue::get(f32);
+                return PoisonValue::get(floatType(v->getType()));
             if (isa<UndefValue>(v))
-                return UndefValue::get(f32);
+                return UndefValue::get(floatType(v->getType()));
+            if (auto* c = dyn_cast<Constant>(v); c && v->getType()->isVectorTy())
+            {
+                std::vector<Constant*> elements;
+                for (unsigned i = 0; i < cast<FixedVectorType>(v->getType())->getNumElements(); ++i)
+                {
+                    Constant* e = c->getAggregateElement(i);
+                    if (auto* fp = dyn_cast_or_null<ConstantFP>(e))
+                        elements.push_back(demote(fp));
+                    else if (e && isa<UndefValue>(e))
+                        elements.push_back(isa<PoisonValue>(e) ? PoisonValue::get(f32) : UndefValue::get(f32));
+                    else
+                        return nullptr;
+                }
+                return ConstantVector::get(elements);
+            }
             auto it = demoted.find(v);
             return it != demoted.end() ? it->second : nullptr;
         };
@@ -382,13 +687,13 @@ namespace air
                 auto op = [&](unsigned i) { return value(inst.getOperand(i)); };
                 if (auto* phi = dyn_cast<PHINode>(&inst))
                 {
-                    PHINode* p = b.CreatePHI(f32, phi->getNumIncomingValues());
+                    PHINode* p = b.CreatePHI(floatType(phi->getType()), phi->getNumIncomingValues());
                     phis.push_back({ phi, p });
                     result = p;
                 }
-                else if (isa<FPExtInst>(inst) && inst.getOperand(0)->getType()->isFloatTy())
+                else if (isa<FPExtInst>(inst) && isFloat(inst.getOperand(0)->getType()))
                     result = inst.getOperand(0);
-                else if (isa<FPTruncInst>(inst) && inst.getType()->isFloatTy())
+                else if (isa<FPTruncInst>(inst) && isFloat(inst.getType()))
                 {
                     if (Value* v = op(0))
                         inst.replaceAllUsesWith(v);
@@ -408,13 +713,19 @@ namespace air
                 else if (auto* cmp = dyn_cast<FCmpInst>(&inst); cmp && op(0) && op(1))
                     inst.replaceAllUsesWith(b.CreateFCmp(cmp->getPredicate(), op(0), op(1)));
                 else if ((isa<SIToFPInst>(inst) || isa<UIToFPInst>(inst)) && isDouble(inst.getType()))
-                    result = isa<SIToFPInst>(inst) ? b.CreateSIToFP(inst.getOperand(0), f32)
-                                                   : b.CreateUIToFP(inst.getOperand(0), f32);
+                    result = isa<SIToFPInst>(inst) ? b.CreateSIToFP(inst.getOperand(0), floatType(inst.getType()))
+                                                   : b.CreateUIToFP(inst.getOperand(0), floatType(inst.getType()));
                 else if ((isa<FPToSIInst>(inst) || isa<FPToUIInst>(inst)) && op(0))
                     inst.replaceAllUsesWith(isa<FPToSIInst>(inst) ? b.CreateFPToSI(op(0), inst.getType())
                                                                   : b.CreateFPToUI(op(0), inst.getType()));
                 else if (auto* sel = dyn_cast<SelectInst>(&inst); sel && op(1) && op(2))
                     result = b.CreateSelect(sel->getCondition(), op(1), op(2));
+                else if (isa<ExtractElementInst>(inst) && op(0))
+                    result = b.CreateExtractElement(op(0), inst.getOperand(1));
+                else if (isa<InsertElementInst>(inst) && op(0) && op(1))
+                    result = b.CreateInsertElement(op(0), op(1), inst.getOperand(2));
+                else if (auto* sv = dyn_cast<ShuffleVectorInst>(&inst); sv && op(0) && op(1))
+                    result = b.CreateShuffleVector(op(0), op(1), sv->getShuffleMask());
                 else if (auto* call = dyn_cast<CallInst>(&inst))
                 {
                     Function* callee = call->getCalledFunction();
@@ -431,12 +742,12 @@ namespace air
                         // overloaded on the floating point type only
                         std::vector<Type*> types;
                         if (isDouble(call->getType()))
-                            types.push_back(f32);
+                            types.push_back(floatType(call->getType()));
                         else
                             for (Value* a : args)
-                                if (a->getType()->isFloatTy())
+                                if (isFloat(a->getType()))
                                 {
-                                    types.push_back(f32);
+                                    types.push_back(a->getType());
                                     break;
                                 }
 #if LLVM_VERSION_MAJOR >= 20
@@ -451,7 +762,7 @@ namespace air
                         std::vector<Type*> params;
                         for (Value* a : args)
                             params.push_back(a->getType());
-                        Type* ret = isDouble(call->getType()) ? f32 : call->getType();
+                        Type* ret = isDouble(call->getType()) ? floatType(call->getType()) : call->getType();
                         replacement = cast<Function>(module.getOrInsertFunction(callee->getName().str() + "f",
                                                                                 FunctionType::get(ret, params, false))
                                                              .getCallee());
@@ -507,6 +818,89 @@ namespace air
             (*it)->eraseFromParent();
     }
 
+    // Functions that are not inlined: those that inlining everything
+    // would copy into the entries so often that their copies make up much
+    // of the code. Sizes count instructions, with what the function calls
+    // inlined. Not: functions whose address is taken, recursive ones and
+    // variadic ones.
+    static std::set<Function*> keptFunctions(Module& module, const std::set<std::string>& entryNames)
+    {
+        std::map<Function*, std::map<Function*, unsigned>> calls;
+        std::map<Function*, uint64_t> own;
+        for (Function& f : module)
+        {
+            if (f.isDeclaration())
+                continue;
+            for (BasicBlock& bb : f)
+                for (Instruction& inst : bb)
+                {
+                    ++own[&f];
+                    if (auto* call = dyn_cast<CallBase>(&inst))
+                        if (Function* callee = call->getCalledFunction(); callee && !callee->isDeclaration())
+                            ++calls[&f][callee];
+                }
+        }
+
+        // Expanded sizes; functions on a cycle are never kept
+        std::map<Function*, uint64_t> size;
+        std::set<Function*> onStack, recursive;
+        std::function<uint64_t(Function*)> expanded = [&](Function* f) -> uint64_t
+        {
+            if (auto it = size.find(f); it != size.end())
+                return it->second;
+            if (onStack.count(f))
+            {
+                recursive.insert(f);
+                return own[f];
+            }
+            onStack.insert(f);
+            uint64_t s = own[f];
+            for (auto [callee, n] : calls[f])
+                s = std::min<uint64_t>(s + n * expanded(callee), uint64_t(1) << 40);
+            onStack.erase(f);
+            return size[f] = s;
+        };
+
+        // Copies of each function when everything is inlined into the
+        // entries (in topological order: callers first)
+        std::vector<Function*> order;
+        std::set<Function*> visited;
+        std::function<void(Function*)> post = [&](Function* f)
+        {
+            if (!visited.insert(f).second)
+                return;
+            for (auto [callee, n] : calls[f])
+                post(callee);
+            order.push_back(f);
+        };
+        std::map<Function*, uint64_t> copies;
+        for (const std::string& name : entryNames)
+        {
+            Function* e = module.getFunction(name);
+            expanded(e);
+            post(e);
+            copies[e] = 1;
+        }
+        std::set<Function*> kept;
+        for (auto it = order.rbegin(); it != order.rend(); ++it)
+        {
+            Function* f = *it;
+            uint64_t n = copies[f];
+            // A kept function is one copy (its callees are inlined into
+            // that one)
+            bool keep = !entryNames.count(f->getName().str()) && !recursive.count(f) && !f->hasAddressTaken()
+                        && !f->isVarArg() && n >= 2 && size[f] >= MinKeptSize && (n - 1) * size[f] >= MinKeptSavings;
+            if (keep)
+            {
+                kept.insert(f);
+                n = 1;
+            }
+            for (auto [callee, k] : calls[f])
+                copies[callee] = std::min<uint64_t>(copies[callee] + n * k, uint64_t(1) << 40);
+        }
+        return kept;
+    }
+
     void prepare(Module& module, const Options& options, Diagnostics& diag)
     {
         std::set<std::string> entryNames;
@@ -527,14 +921,25 @@ namespace air
             return;
 
         // Everything else is inlined into the entries (Metal has no
-        // function pointers, and address spaces are then known per use)
+        // function pointers, and address spaces are then known per use),
+        // except large functions that would be inlined many times: they
+        // stay functions (see keptFunctions()), as inlining them makes
+        // code that Metal's GPU compiler takes very long for
+        std::set<Function*> kept = keptFunctions(module, entryNames);
         for (Function& f : module)
         {
             if (f.isDeclaration() || entryNames.count(f.getName().str()))
                 continue;
             f.removeFnAttr(Attribute::NoInline);
             f.removeFnAttr(Attribute::OptimizeNone);
-            f.addFnAttr(Attribute::AlwaysInline);
+            f.removeFnAttr(Attribute::AlwaysInline);
+            if (kept.count(&f))
+            {
+                f.addFnAttr(Attribute::NoInline);
+                f.addFnAttr(KeptAttribute);
+            }
+            else
+                f.addFnAttr(Attribute::AlwaysInline);
             f.setLinkage(GlobalValue::InternalLinkage);
         }
 
@@ -571,7 +976,7 @@ namespace air
         {
             if (f.isDeclaration())
                 continue;
-            if (!entryNames.count(f.getName().str()))
+            if (!entryNames.count(f.getName().str()) && !f.hasFnAttribute(KeptAttribute))
             {
                 diag.error("function '" + f.getName().str() + "' could not be inlined "
                            "(recursive, or its address is taken)");
@@ -587,9 +992,17 @@ namespace air
                             expandIntrinsic(*call);
                     }
             expandConstantExprs(f);
+            expandMaskBitcasts(f);
+            expandWideBitcasts(f, diag);
             if (f.hasPersonalityFn())
                 f.setPersonalityFn(nullptr);
         }
+
+        // The functions that are left: entries and kept ones
+        std::set<std::string> functionNames;
+        for (Function& f : module)
+            if (!f.isDeclaration())
+                functionNames.insert(f.getName().str());
 
         // OptiX launch params (a global the host writes before each
         // launch): Metal has no mutable globals, so they come from the
@@ -615,6 +1028,32 @@ namespace air
                 lp->eraseFromParent();
         }
 
+        // Stack variables that are stored in memory: into device memory;
+        // callees first (pointers that a kept function stores make its
+        // callers' stack variables move)
+        if (options.passState)
+        {
+            // fake-owl-frame: the stack a call needs, with what it calls
+            std::map<Function*, std::set<unsigned>> escaping;
+            std::map<Function*, uint64_t> stack;
+            for (Function* f : calleesFirst(module, functionNames))
+            {
+                uint64_t calls = 0;
+                for (BasicBlock& bb : *f)
+                    for (Instruction& inst : bb)
+                        if (auto* call = dyn_cast<CallBase>(&inst))
+                            if (Function* callee = call->getCalledFunction(); callee && stack.count(callee))
+                                calls = std::max(calls, stack[callee]);
+                uint64_t size = moveEscapingAllocas(*f, escaping, diag);
+                stack[f] = size + calls;
+                if (size != 0 && f->getName().starts_with("__boundsFunc__"))
+                    diag.error("a stack variable of bounds program " + f->getName().str() + " is stored in memory "
+                               "(not supported)");
+                if (stack[f] != 0)
+                    f->addFnAttr("fake-owl-frame", std::to_string(stack[f]));
+            }
+        }
+
         // Pointers stored in memory are host pointers: device memory is
         // also host memory, at another address on the GPU. The runtime
         // translates each pointer loaded from memory (GPU pointers stay as
@@ -624,7 +1063,7 @@ namespace air
             PointerType* ptr = PointerType::get(module.getContext(), 0);
             FunctionCallee translate = module.getOrInsertFunction("fakeOwlTranslatePointer",
                                                                   FunctionType::get(ptr, { ptr }, false));
-            for (const std::string& name : entryNames)
+            for (const std::string& name : functionNames)
                 for (BasicBlock& bb : *module.getFunction(name))
                     for (Instruction& inst : make_early_inc_range(bb))
                     {
@@ -634,10 +1073,10 @@ namespace air
                         t->insertAfter(&inst);
                         inst.replaceUsesWithIf(t, [t](Use& u) { return u.getUser() != t; });
                     }
-            lowerPrintf(module, entryNames, diag);
+            lowerPrintf(module, functionNames, diag);
         }
 
-        for (const std::string& name : entryNames)
+        for (const std::string& name : functionNames)
             demoteDoubles(*module.getFunction(name), diag);
     }
 } // air

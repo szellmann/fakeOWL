@@ -51,6 +51,13 @@ namespace
         device uchar* printfCursor;
         device uchar* printfEnd;
 
+        // Frames (see FrameArgs): this thread's stack, and the first free
+        // byte on it
+        device uchar* stack;
+        uint stackTop;
+        uint stackSize;
+        device atomic_uint* stackOverflow;
+
         // any-hit and intersection programs
         uint anyHit;
         bool ignored;
@@ -71,6 +78,11 @@ namespace
     constant bool fakeOwlCrossModuleValue [[function_constant(1)]];
     constant bool fakeOwlCrossModule = is_function_constant_defined(fakeOwlCrossModuleValue)
                                        && fakeOwlCrossModuleValue;
+
+    // Pipelines for launches with programs that use frames (see
+    // FrameArgs) are made with this set
+    constant bool fakeOwlFramesValue [[function_constant(2)]];
+    constant bool fakeOwlFrames = is_function_constant_defined(fakeOwlFramesValue) && fakeOwlFramesValue;
 
     // The instances around the innermost one, outermost first
     struct NestedInstances
@@ -117,13 +129,43 @@ extern "C" void fakeOwlCallBounds(thread void* state, uint id, device const void
 
 #define S ((thread State*)state)
 
+// A program's frame is gone when it returns
 #define FAKE_OWL_CALL(Kind, state, id)                       \
     do {                                                     \
+        uint stackTop = ((thread State*)(state))->stackTop;  \
         if (fakeOwlCrossModule)                              \
             ((thread State*)(state))->launch->programs[id](state); \
         else                                                 \
             fakeOwlCall##Kind(state, id);                    \
+        if (fakeOwlFrames)                                   \
+            ((thread State*)(state))->stackTop = stackTop;   \
     } while (false)
+
+// The frame of a program call (fake_owl_air: moveEscapingAllocas()); size:
+// a multiple of 16. If the stack is full, the host makes it larger for the
+// next launch; this one gets the bottom of the stack (its results are
+// wrong).
+extern "C" device void* fakeOwlFrame(thread void* state, uint size)
+{
+    if (!fakeOwlFrames)
+        return nullptr;
+    if (S->stackTop + size > S->stackSize)
+    {
+        atomic_store_explicit(S->stackOverflow, 1u, memory_order_relaxed);
+        return S->stack;
+    }
+    device uchar* frame = S->stack + S->stackTop;
+    S->stackTop += size;
+    return frame;
+}
+
+// The end of a frame of a function that device code calls (programs'
+// frames end with them)
+extern "C" void fakeOwlFramePop(thread void* state, uint size)
+{
+    if (fakeOwlFrames)
+        S->stackTop -= min(size, S->stackTop);
+}
 
 extern "C" uint fakeOwlLaunchIndex(thread void* state, uint dim) { return dim < 2 ? S->launchIndex[dim] : 0; }
 extern "C" uint fakeOwlLaunchDims(thread void* state, uint dim) { return dim < 2 ? S->launch->launchDims[dim] : 1; }
@@ -479,6 +521,10 @@ extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
     sub.tmin = tmin;
     sub.tmax = tmax;
     sub.instance = nullptr;
+    sub.stack = S->stack;
+    sub.stackTop = S->stackTop;
+    sub.stackSize = S->stackSize;
+    sub.stackOverflow = S->stackOverflow;
     sub.nested = nullptr;
     sub.primID = 0;
     sub.sbtGASIndex = 0;
@@ -532,6 +578,8 @@ extern "C" device void* fakeOwlTranslatePointer(thread void* state, device void*
     constant MetalLaunch* launch = S->launch;
     ulong host = ulong(p);
     if (host - launch->heapGpuStart < launch->heapGpuSize)
+        return p;
+    if (fakeOwlFrames && host - launch->stackGpuStart < launch->stackGpuSize)
         return p;
     uint lo = 0, hi = launch->numHeapRegions;
     while (lo < hi) // first region that starts after host
@@ -629,21 +677,37 @@ extern "C" int __fake_owl_atomic_cas_i32(device void* p, int compare, int value)
 }
 
 kernel void fakeOwlLaunch(constant MetalLaunch& launch [[buffer(0)]],
+                          constant FrameArgs& frames [[buffer(1), function_constant(fakeOwlFrames)]],
                           uint2 gid [[thread_position_in_grid]])
 {
-    if (gid.x >= launch.launchDims[0] || gid.y >= launch.launchDims[1])
+    uint2 index = gid;
+    if (fakeOwlFrames)
+        index += uint2(frames.origin[0], frames.origin[1]);
+    if (index.x >= launch.launchDims[0] || index.y >= launch.launchDims[1])
         return;
 
     State state;
     state.launch = &launch;
-    state.launchIndex[0] = gid.x;
-    state.launchIndex[1] = gid.y;
+    state.launchIndex[0] = index.x;
+    state.launchIndex[1] = index.y;
+    state.stack = nullptr;
+    state.stackTop = 0;
+    state.stackSize = 0;
+    state.stackOverflow = nullptr;
+    if (fakeOwlFrames)
+    {
+        state.stack = (device uchar*)frames.stack + ulong(gid.y * launch.launchDims[0] + gid.x) * frames.stackSize;
+        state.stackSize = frames.stackSize;
+        state.stackOverflow = (device atomic_uint*)frames.overflow;
+    }
     state.sbtData = launch.rayGen.sbtData;
     state.p0 = nullptr;
     state.p1 = nullptr;
     state.instance = nullptr;
     state.nested = nullptr;
-    FAKE_OWL_CALL(RayGen, &state, launch.rayGen.programId);
+    // Always from the pipeline's own library (cross-module launches, too:
+    // its frame then needn't fit into each level of indirect calls)
+    fakeOwlCallRayGen(&state, launch.rayGen.programId);
 }
 
 // Runs a bounds program for each primitive of a user geometry; boxes as

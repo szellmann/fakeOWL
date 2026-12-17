@@ -38,8 +38,10 @@ OPTIX_CLOSEST_HIT_PROGRAM(sphere)()
     const vec3f dir = optixGetWorldRayDirection();
     const vec3f hit = org + optixGetRayTmax() * dir;
 
-    PerRayData behind = { 0 };
+    PerRayData &prd = owl::getPRD<PerRayData>();
+    ++*prd.hits;
+    PerRayData behind = { 0, prd.hits };
     owl::Ray ray(hit, dir, 2.f * self.radius + 1e-3f, 1e30f);
     owl::traceRay(self.world, ray, behind);
-    owl::getPRD<PerRayData>().value = ValueSphere + behind.value;
+    prd.value = ValueSphere + behind.value;
 }

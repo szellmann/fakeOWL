@@ -144,8 +144,30 @@ namespace fake
             FAKE_OWL_GPU_PTR(uint8_t) log;
             // Launches with programs of several modules (pipelines made
             // with fakeOwlCrossModule set): program ids are indices into
-            // this table of the programs' visible functions
+            // this table of the programs' visible functions (except the ray
+            // generation program's: it is in the pipeline's library)
             FAKE_OWL_PROGRAM_TABLE programs;
+            // Launches with frames (pipelines made with fakeOwlFrames
+            // set): the GPU addresses of the frame stacks, which pointers
+            // loaded from memory may point into (not translated)
+            uint64_t stackGpuStart;
+            uint64_t stackGpuSize;
+        };
+
+        // Program calls get frames, for their stack variables that are
+        // stored in memory, from a per-thread stack in device memory
+        // (fake_owl_air: moveEscapingAllocas()). Launches with frames run
+        // in tiles of rows, so that the stacks of a tile's threads fit into
+        // the stack buffer; thread (x, y) of a tile is launch index
+        // origin + (x, y), its stack starts at stack + (y * launchDims[0]
+        // + x) * stackSize
+        struct FrameArgs
+        {
+            FAKE_OWL_GPU_PTR(uint8_t) stack;
+            FAKE_OWL_GPU_PTR(uint32_t) overflow; // set if a stack overflowed
+            uint32_t origin[2];
+            uint32_t stackSize;
+            uint32_t pad;
         };
 
         // The log starts with the number of bytes used, records follow:

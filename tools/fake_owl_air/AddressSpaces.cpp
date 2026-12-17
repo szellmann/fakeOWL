@@ -13,9 +13,19 @@
 //     ray's per-ray data, on the stack of ray gen, into payload registers)
 //   - constant globals: constant
 //   - GEPs, phis, selects, freezes: the space of their pointer operands
+//
+// Functions that are not inlined (KeptAttribute) get a version per
+// combination of the spaces of their pointer arguments; the pointers they
+// return are in the space their return instructions give (the function's
+// entry in the SpaceMap).
+
+#include <map>
+#include <set>
+#include <vector>
 
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/Transforms/Utils/Cloning.h>
 
 #include "Air.h"
 
@@ -45,10 +55,17 @@ namespace air
 
             explicit Inference(Diagnostics& d) : diag(d) {}
 
+            // Versions of kept functions, by function and spaces of their
+            // pointer parameters
+            std::map<std::pair<Function*, std::vector<unsigned>>, Function*> versions;
+            std::set<Function*> analyzed;
+
             unsigned get(const Value* v) const
             {
                 if (auto* g = dyn_cast<GlobalVariable>(v))
                     return g->isConstant() ? SpaceConstant : SpaceUnknown;
+                if (isa<ConstantPointerNull>(v) || isa<UndefValue>(v))
+                    return SpaceUnknown;
                 auto it = spaces.find(v);
                 return it == spaces.end() ? SpaceUnknown : it->second;
             }
@@ -90,6 +107,12 @@ namespace air
                     }
                     return;
                 }
+                if (auto* ret = dyn_cast<ReturnInst>(&inst))
+                {
+                    if (Value* v = ret->getReturnValue(); v && v->getType()->isPointerTy() && !isa<Constant>(v))
+                        set(inst.getFunction(), get(v), &inst);
+                    return;
+                }
                 if (!inst.getType()->isPointerTy())
                     return;
                 if (isa<AllocaInst>(inst))
@@ -114,8 +137,15 @@ namespace air
                     for (const Value* in : phi->incoming_values())
                         set(&inst, get(in), &inst);
                 }
-                else if (isa<CallBase>(inst))
-                    set(&inst, SpaceDevice, &inst);
+                else if (auto* call = dyn_cast<CallBase>(&inst))
+                {
+                    // kept functions (versions): what they return
+                    Function* callee = call->getCalledFunction();
+                    if (callee && !callee->isDeclaration())
+                        set(&inst, get(callee), &inst);
+                    else
+                        set(&inst, SpaceDevice, &inst);
+                }
                 else
                 {
                     std::string text;
@@ -128,12 +158,87 @@ namespace air
         };
     } // namespace
 
+    namespace
+    {
+        // Infers f's spaces, with versions of the kept functions it calls
+        void analyze(Inference& inf, Function& f)
+        {
+            if (!inf.analyzed.insert(&f).second)
+                return;
+            for (int round = 0; round < 100 && inf.diag.ok(); ++round)
+            {
+                for (int iteration = 0; iteration < 100; ++iteration)
+                {
+                    inf.changed = false;
+                    for (const BasicBlock& bb : f)
+                        for (const Instruction& inst : bb)
+                            inf.visit(inst);
+                    if (!inf.changed || !inf.diag.ok())
+                        break;
+                }
+
+                // Calls of kept functions whose arguments' spaces are
+                // known (or never will be: null, undef): to the version
+                // for them
+                bool called = false;
+                for (BasicBlock& bb : f)
+                    for (Instruction& inst : bb)
+                    {
+                        auto* call = dyn_cast<CallBase>(&inst);
+                        Function* callee = call ? call->getCalledFunction() : nullptr;
+                        if (!callee || callee->isDeclaration() || !callee->hasFnAttribute(KeptAttribute)
+                            || inf.analyzed.count(callee))
+                            continue;
+                        std::vector<unsigned> sig;
+                        bool known = true;
+                        for (unsigned i = 0; i < call->arg_size(); ++i)
+                        {
+                            Value* a = call->getArgOperand(i);
+                            if (!a->getType()->isPointerTy())
+                                continue;
+                            unsigned space = inf.get(a);
+                            if (space == SpaceUnknown)
+                            {
+                                if (!isa<Constant>(a))
+                                    known = false;
+                                space = SpaceDevice;
+                            }
+                            sig.push_back(space);
+                        }
+                        if (!known && round < 50)
+                            continue;
+                        Function*& version = inf.versions[{ callee, sig }];
+                        if (!version)
+                        {
+                            ValueToValueMapTy map;
+                            version = CloneFunction(callee, map);
+                            std::string suffix;
+                            for (unsigned space : sig)
+                                suffix += spaceName(space)[0];
+                            version->setName(callee->getName() + ".as." + suffix);
+                            unsigned p = 0;
+                            for (Argument& arg : version->args())
+                                if (arg.getType()->isPointerTy())
+                                    inf.set(&arg, sig[p++], nullptr);
+                            analyze(inf, *version);
+                        }
+                        call->setCalledFunction(version);
+                        called = true;
+                    }
+                if (!called)
+                    break;
+            }
+        }
+    }
+
     SpaceMap inferAddressSpaces(Module& module, const Options& options, Diagnostics& diag)
     {
         Inference inf(diag);
+        std::vector<Function*> entries;
         for (const Entry& e : options.entries)
         {
             Function* f = module.getFunction(e.name);
+            entries.push_back(f);
             unsigned p = 0;
             for (Argument& arg : f->args())
             {
@@ -143,21 +248,28 @@ namespace air
                 ++p;
             }
         }
+        for (Function* f : entries)
+            analyze(inf, *f);
 
-        for (int iteration = 0; iteration < 100; ++iteration)
+        // The kept functions themselves are replaced by their versions
+        // (they may call each other)
+        std::vector<Function*> originals;
+        for (Function& f : module)
+            if (!f.isDeclaration() && f.hasFnAttribute(KeptAttribute) && !inf.analyzed.count(&f))
+                originals.push_back(&f);
+        for (Function* f : originals)
+            f->dropAllReferences();
+        for (Function* f : originals)
         {
-            inf.changed = false;
-            for (const Entry& e : options.entries)
-                for (const BasicBlock& bb : *module.getFunction(e.name))
-                    for (const Instruction& inst : bb)
-                        inf.visit(inst);
-            if (!inf.changed || !diag.ok())
-                break;
+            if (f->use_empty())
+                f->eraseFromParent();
+            else
+                diag.error("internal: kept function " + f->getName().str() + " without a version");
         }
 
         // Pointers only ever null or undef: any space does
-        for (const Entry& e : options.entries)
-            for (const BasicBlock& bb : *module.getFunction(e.name))
+        for (Function* f : inf.analyzed)
+            for (const BasicBlock& bb : *f)
                 for (const Instruction& inst : bb)
                     if (inst.getType()->isPointerTy() && inf.get(&inst) == SpaceUnknown)
                         inf.spaces[&inst] = SpaceDevice;
