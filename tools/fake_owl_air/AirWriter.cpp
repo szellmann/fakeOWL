@@ -341,12 +341,18 @@ namespace air
             }
 
             // llvm.vector.reduce.{add,mul,and,or,xor,umin,umax,smin,smax}
-            // on integer vectors, as a chain of scalar operations (min and
-            // max: compare and select)
+            // on integer vectors and llvm.vector.reduce.{fadd,fmul,fmin,fmax}
+            // on floating point vectors, as a chain of scalar operations
+            // (integer min and max: compare and select; fmin and fmax: AIR's
+            // scalar fmin and fmax, which, like the reductions, return the
+            // other operand for a NaN; fadd and fmul: in order, from the start
+            // value, which is right with or without reassociation)
             bool vectorReduce(const IntrinsicInst& ii, const std::string& v)
             {
                 const char* op = nullptr;
                 const char* cmp = nullptr;
+                const char* fcall = nullptr;
+                bool fp = false;
                 switch (ii.getIntrinsicID())
                 {
                 case Intrinsic::vector_reduce_add: op = "add"; break;
@@ -358,20 +364,36 @@ namespace air
                 case Intrinsic::vector_reduce_umax: cmp = "ugt"; break;
                 case Intrinsic::vector_reduce_smin: cmp = "slt"; break;
                 case Intrinsic::vector_reduce_smax: cmp = "sgt"; break;
+                case Intrinsic::vector_reduce_fadd: op = "fadd"; fp = true; break;
+                case Intrinsic::vector_reduce_fmul: op = "fmul"; fp = true; break;
+                case Intrinsic::vector_reduce_fmin: fcall = "fmin"; fp = true; break;
+                case Intrinsic::vector_reduce_fmax: fcall = "fmax"; fp = true; break;
                 default: return false;
                 }
-                const Value* vec = ii.getArgOperand(0);
+                // fadd and fmul take the start value first, then the vector
+                bool hasStart = fp && op;
+                const Value* vec = ii.getArgOperand(hasStart ? 1 : 0);
                 auto* vt = dyn_cast<FixedVectorType>(vec->getType());
-                if (!vt || !vt->getElementType()->isIntegerTy())
+                if (!vt || (fp ? !vt->getElementType()->isFloatingPointTy() : !vt->getElementType()->isIntegerTy()))
                     return false;
                 std::string et = type(vt->getElementType());
-                std::string acc;
-                for (unsigned i = 0; i < vt->getNumElements(); ++i)
+                std::string fm = fastMath(ii);
+                std::string fname;
+                if (fcall)
                 {
-                    bool last = i + 1 == vt->getNumElements();
-                    std::string e = last && i == 0 ? v : temp();
+                    bool fast = ii.getFastMathFlags().approxFunc();
+                    fname = std::string("air.") + (fast ? "fast_" : "") + fcall + "." + typeSuffix(vt->getElementType());
+                    declare(fname, vt->getElementType(), { et, et }, true);
+                }
+                std::string acc = hasStart ? ref(ii.getArgOperand(0)) : "";
+                unsigned n = vt->getNumElements();
+                for (unsigned i = 0; i < n; ++i)
+                {
+                    bool last = i + 1 == n;
+                    bool first = acc.empty();
+                    std::string e = last && first ? v : temp();
                     line(e + " = extractelement " + typed(vec) + ", i32 " + std::to_string(i));
-                    if (i > 0)
+                    if (!first)
                     {
                         std::string r = last ? v : temp();
                         if (cmp)
@@ -380,8 +402,10 @@ namespace air
                             line(c + " = icmp " + cmp + " " + et + " " + acc + ", " + e);
                             line(r + " = select i1 " + c + ", " + et + " " + acc + ", " + et + " " + e);
                         }
+                        else if (fcall)
+                            line(r + " = call " + fm + et + " @" + quoted(fname) + "(" + et + " " + acc + ", " + et + " " + e + ")");
                         else
-                            line(r + " = " + op + " " + et + " " + acc + ", " + e);
+                            line(r + " = " + op + " " + (fp ? fm : "") + et + " " + acc + ", " + e);
                         e = r;
                     }
                     acc = e;
