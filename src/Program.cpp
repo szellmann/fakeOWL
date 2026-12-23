@@ -13,6 +13,9 @@
 #ifdef FAKE_OWL_BACKEND_METAL
 #include "Metal.h"
 #endif
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+#include "WebGPU.h"
+#endif
 #include "Module.h"
 #include "Program.h"
 
@@ -34,6 +37,9 @@ namespace fake
         // Programs are called by id on the GPU (a module without the
         // program ignores the id)
         entryPointSym = module->handle != nullptr ? (void*)uintptr_t(metal::programId(s)) : nullptr;
+#elif defined(FAKE_OWL_BACKEND_WEBGPU)
+        // Programs are called by id on the GPU, as with Metal
+        entryPointSym = module->handle != nullptr ? (void*)uintptr_t(webgpu::programId(s)) : nullptr;
 #else
         entryPointSym = dlsym(module->handle, s.c_str());
 #endif

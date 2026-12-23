@@ -23,6 +23,8 @@
 #include "EmbreeParallel.h"
 #elif defined(FAKE_OWL_BACKEND_METAL)
 #include "MetalParallel.h"
+#elif defined(FAKE_OWL_BACKEND_WEBGPU)
+#include "WebGPUParallel.h"
 #else
 #error "No backend selected, set FAKE_OWL_BACKEND in CMake"
 #endif

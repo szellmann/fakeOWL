@@ -27,6 +27,13 @@
 
 #define __inline__ inline
 
+// WebGPU device code: __noinline__ functions are kept out of line, and their
+// names carry a marker (the ABI tag) from which fake_owl_wgsl outlines them
+// (writes them once, into the kernel's state machine, see --help)
+#if defined(FAKE_OWL_DEVICE_IR) && defined(__wasm32__) && !defined(__noinline__)
+# define __noinline__ __attribute__((noinline, abi_tag("fakeOwlOutline")))
+#endif
+
 #ifdef _MSC_VER
 # define __forceinline__ __forceinline
 #else

@@ -20,8 +20,8 @@ option(FAKE_OWL_BUILD_SAMPLES "Build the Samples?" OFF)
 option(FAKE_OWL_BUILD_TESTS "Build the image tests? (needs the samples)" OFF)
 
 # Ray tracing backend: decides tracing, textures and the parallel loop
-set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray|embree|metal)")
-set_property(CACHE FAKE_OWL_BACKEND PROPERTY STRINGS visionaray embree metal)
+set(FAKE_OWL_BACKEND "visionaray" CACHE STRING "Ray tracing backend (visionaray|embree|metal|webgpu)")
+set_property(CACHE FAKE_OWL_BACKEND PROPERTY STRINGS visionaray embree metal webgpu)
 
 # Visionaray backend: branching factor of the BVHs over geometry. "auto"
 # uses 8-wide BVHs with AVX2, 4-wide ones otherwise (SSE4.1, NEON, none).
@@ -38,14 +38,33 @@ if (FAKE_OWL_BACKEND STREQUAL "metal")
   add_subdirectory(tools/fake_owl_air)
 endif()
 
+# WebGPU backend (Emscripten builds): device code is converted for the GPU
+# with fake_owl_wgsl, a tool for the build machine (tools/fake_owl_wgsl,
+# built separately)
+if (FAKE_OWL_BACKEND STREQUAL "webgpu")
+  # Headers Emscripten lacks, for OWL's headers (also for targets that use
+  # them without linking owl, such as the samples' viewer)
+  include_directories(SYSTEM ${PROJECT_SOURCE_DIR}/src/compat/emscripten)
+  set(FAKE_OWL_WGSL_EXECUTABLE "" CACHE FILEPATH "fake_owl_wgsl, built for the build machine from tools/fake_owl_wgsl")
+  if (NOT EXISTS "${FAKE_OWL_WGSL_EXECUTABLE}")
+    message(FATAL_ERROR "The WebGPU backend needs FAKE_OWL_WGSL_EXECUTABLE (build tools/fake_owl_wgsl for the build machine first)")
+  endif()
+endif()
+
 add_subdirectory(src)
 
 set(fakeOwl_LIBRARY ${fakeOwl_LIBRARY} PARENT_SCOPE)
 
 # fake_owl_compile_and_embed() and friends, for the samples and for projects
 # that add fakeOwl with add_subdirectory()
-if (FAKE_OWL_BUILD_SAMPLES OR NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+if (FAKE_OWL_BUILD_SAMPLES OR FAKE_OWL_BACKEND STREQUAL "webgpu" OR NOT CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
   include(cmake/configure_fake_owl.cmake)
+endif()
+
+# WebGPU backend: tests/webgpu renders int01's device code into a page
+# without a window (the samples are built as pages too, see below)
+if (FAKE_OWL_BACKEND STREQUAL "webgpu" AND CMAKE_SOURCE_DIR STREQUAL PROJECT_SOURCE_DIR)
+  add_subdirectory(tests/webgpu)
 endif()
 
 #--- test application -------------------------------------
@@ -56,7 +75,20 @@ endif()
 if (FAKE_OWL_BUILD_SAMPLES)
   include_directories(${QT_OWL_INCLUDES})
   include_directories(${PROJECT_SOURCE_DIR})
-  add_subdirectory(submodules/glfw)
+  if (EMSCRIPTEN)
+    # Browser builds (WebGPU backend): samples are pages, and windows are
+    # Emscripten's GLFW with its OpenGL emulation (for OWLViewer's
+    # immediate-mode drawing); cmake/configure_glfw.cmake uses this target
+    add_library(glfw INTERFACE)
+    target_compile_options(glfw INTERFACE -sUSE_GLFW=3)
+    target_link_options(glfw INTERFACE -sUSE_GLFW=3 -sLEGACY_GL_EMULATION=1
+      "SHELL:--post-js ${PROJECT_SOURCE_DIR}/src/WebGPUSamplesGL.js")
+    set_property(TARGET glfw APPEND PROPERTY INTERFACE_LINK_DEPENDS
+      ${PROJECT_SOURCE_DIR}/src/WebGPUSamplesGL.js)
+    set(CMAKE_EXECUTABLE_SUFFIX ".html")
+  else()
+    add_subdirectory(submodules/glfw)
+  endif()
   include_directories(samples/common)
   include_directories(samples/common/3rdParty)
   add_subdirectory(samples)
@@ -70,6 +102,12 @@ if (FAKE_OWL_BUILD_SAMPLES)
   add_subdirectory(samples/s05-rtow)
   add_subdirectory(samples/s08-sierpinski)
   add_subdirectory(samples/optix7course)
+  if (EMSCRIPTEN)
+    # Pages have no file system: files samples read are packaged into them,
+    # at the paths the samples read them from
+    set(int15Data ${PROJECT_SOURCE_DIR}/samples/int15-cookBilliardScene/data)
+    target_link_options(int15-cookBilliardScene PRIVATE "SHELL:--preload-file ${int15Data}@${int15Data}")
+  endif()
   # add_subdirectory(samples/owlDVR)
   # add_subdirectory(samples/owlPhotonMapping)
   # add_subdirectory(samples/owlptdvr)

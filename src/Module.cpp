@@ -15,6 +15,9 @@
 #ifdef FAKE_OWL_BACKEND_METAL
 #include "Metal.h"
 #endif
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+#include "WebGPU.h"
+#endif
 #include "Miss.h"
 #include "Module.h"
 #include "RayGen.h"
@@ -26,6 +29,11 @@ namespace fake
         FAKE_LOG_DBG << "Creating module from library: " << lib;
 #ifdef FAKE_OWL_BACKEND_METAL
         handle = metal::loadModule(lib);
+        return;
+#endif
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+        // lib: the module's WGSL (see fake_owl_compile_and_embed)
+        handle = webgpu::loadModule(lib);
         return;
 #endif
         handle = dlopen(lib, RTLD_NOW);
@@ -67,8 +75,10 @@ namespace fake
             UnregisterManagedResource(programEntries[i].handle);
         }
 
-#ifdef FAKE_OWL_BACKEND_METAL
+#if defined(FAKE_OWL_BACKEND_METAL)
         metal::releaseModule(handle);
+#elif defined(FAKE_OWL_BACKEND_WEBGPU)
+        webgpu::releaseModule(handle);
 #else
         dlclose(handle);
 #endif

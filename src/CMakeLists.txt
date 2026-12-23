@@ -130,8 +130,48 @@ elseif (FAKE_OWL_BACKEND STREQUAL "metal")
         VERBATIM
     )
     add_custom_target(fakeOwlMetalRuntime ALL DEPENDS ${FAKE_OWL_METAL_RUNTIME})
+elseif (FAKE_OWL_BACKEND STREQUAL "webgpu")
+    if (NOT EMSCRIPTEN)
+        message(FATAL_ERROR "The WebGPU backend needs an Emscripten build (emcmake cmake ...)")
+    endif()
+    set(BACKEND_HEADERS
+        WebGPU.h
+        WebGPUParallel.h
+        WebGPUShared.h
+        WebGPUTrace.h
+    )
+    set(BACKEND_SOURCES
+        WebGPU.cpp
+    )
+    set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_WEBGPU)
+    set(BACKEND_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/submodules/visionaray/include)
+    # The WGSL runtime, which fake_owl_wgsl puts in front of every module
+    set(FAKE_OWL_WEBGPU_RUNTIME ${CMAKE_CURRENT_SOURCE_DIR}/WebGPURuntime.wgsl CACHE INTERNAL "")
+    # The device runtime (tracing with Visionaray's BVHs, the OptiX
+    # queries), linked with every module's device code (see
+    # fake_owl_compile_and_embed)
+    set(FAKE_OWL_WEBGPU_DEVICE_RUNTIME ${PROJECT_BINARY_DIR}/fakeOwlWebGPUDevice.o CACHE INTERNAL "")
+    # (as device code, see configure_fake_owl.cmake)
+    if (NOT DEFINED FAKE_OWL_WEBGPU_INLINE_THRESHOLD)
+        set(FAKE_OWL_WEBGPU_INLINE_THRESHOLD 5000)
+    endif()
+    add_custom_command(
+        OUTPUT ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME} ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.frames.yaml
+        COMMAND ${CMAKE_COMMAND} -DRECORD=${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.frames.yaml
+                -P ${PROJECT_SOURCE_DIR}/cmake/fake_owl_compile_frames.cmake --
+                ${CMAKE_CXX_COMPILER} -x c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -DNDEBUG -DVSNRAY_FULL_STACK_TRAVERSAL_=0 -DVSNRAY_CWBVH_VECTOR_NODE_LOADS=1
+                -mllvm -inline-threshold=${FAKE_OWL_WEBGPU_INLINE_THRESHOLD}
+                -I${PROJECT_SOURCE_DIR}/submodules/visionaray/include -I${CMAKE_CURRENT_SOURCE_DIR}
+                -MD -MF ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.d -MT ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}
+                -c ${CMAKE_CURRENT_SOURCE_DIR}/WebGPUDevice.cpp -o ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}
+        DEPENDS WebGPUDevice.cpp WebGPUShared.h ${PROJECT_SOURCE_DIR}/cmake/fake_owl_compile_frames.cmake
+        DEPFILE ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.d
+        COMMENT "Compiling the WebGPU device runtime"
+        VERBATIM
+    )
+    add_custom_target(fakeOwlWebGPUDevice ALL DEPENDS ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME})
 else()
-    message(FATAL_ERROR "Unknown FAKE_OWL_BACKEND: ${FAKE_OWL_BACKEND} (supported: visionaray, embree, metal)")
+    message(FATAL_ERROR "Unknown FAKE_OWL_BACKEND: ${FAKE_OWL_BACKEND} (supported: visionaray, embree, metal, webgpu)")
 endif()
 
 set(HEADERS ${HEADERS} ${BACKEND_HEADERS})
@@ -152,11 +192,37 @@ target_include_directories(owl INTERFACE
 target_compile_definitions(owl PRIVATE ${BACKEND_DEFINITIONS})
 target_include_directories(owl PRIVATE ${BACKEND_INCLUDE_DIRS})
 target_link_libraries(owl PRIVATE ${BACKEND_LIBRARIES})
+if (FAKE_OWL_BACKEND STREQUAL "webgpu")
+    # Headers Emscripten lacks (for OWL's headers)
+    target_include_directories(owl SYSTEM PUBLIC
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/compat/emscripten>
+        $<INSTALL_INTERFACE:include/owl/fakeOwl/compat/emscripten>)
+    # The backend's WebGPU calls (async: programs that launch are built
+    # with JSPI, which lets C++ wait for them)
+    # Host memory is mirrored to one GPU buffer (at most 4 GB, and device
+    # addresses from 0xE0000000 up are the module's data). Files programs
+    # write become downloads on the page (WebGPUPost.js).
+    # (installed: owlConfig.cmake sets them, with the installed files;
+    # FAKE_OWL_WEBGPU_LINK_OPTIONS lists them for executables that load
+    # fakeOwl in side modules, see there)
+    target_link_options(owl INTERFACE
+        "$<BUILD_INTERFACE:SHELL:--js-library ${CMAKE_CURRENT_SOURCE_DIR}/WebGPULibrary.js>"
+        "$<BUILD_INTERFACE:SHELL:--post-js ${CMAKE_CURRENT_SOURCE_DIR}/WebGPUPost.js>"
+        "$<BUILD_INTERFACE:-sJSPI>" "$<BUILD_INTERFACE:-sALLOW_MEMORY_GROWTH=1>"
+        "$<BUILD_INTERFACE:-sMAXIMUM_MEMORY=2GB>" "$<BUILD_INTERFACE:-sSTACK_SIZE=1MB>"
+        "$<BUILD_INTERFACE:-sEXIT_RUNTIME=1>")
+    set_property(TARGET owl APPEND PROPERTY INTERFACE_LINK_DEPENDS
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/WebGPULibrary.js>
+        $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/WebGPUPost.js>)
+endif()
 
 # SIMD instruction set (compiler flags and FAKE_OWL_WITH_xxx definitions)
-include(SetTargetArch)
-fake_owl_set_target_arch(owl)
-message(STATUS "fakeOwl SIMD instruction set: ${FAKE_OWL_SIMD_ISA}")
+# (not with WebGPU: the host is wasm32, device code runs on the GPU)
+if (NOT FAKE_OWL_BACKEND STREQUAL "webgpu")
+    include(SetTargetArch)
+    fake_owl_set_target_arch(owl)
+    message(STATUS "fakeOwl SIMD instruction set: ${FAKE_OWL_SIMD_ISA}")
+endif()
 
 if (FAKE_OWL_BACKEND STREQUAL "visionaray")
     if (FAKE_OWL_VISIONARAY_BVH_WIDTH STREQUAL "auto")
@@ -232,6 +298,18 @@ install(FILES
     ${PROJECT_SOURCE_DIR}/cmake/fake_owl_rewrite_launches.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/owl
 )
+
+if (FAKE_OWL_BACKEND STREQUAL "webgpu")
+    # what fake_owl_compile_and_embed() needs (the translator, built for
+    # the build machine), and the JavaScript side programs link
+    install(PROGRAMS ${FAKE_OWL_WGSL_EXECUTABLE} DESTINATION ${CMAKE_INSTALL_BINDIR})
+    install(FILES ${FAKE_OWL_WEBGPU_RUNTIME} ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}
+                  ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.frames.yaml ${PROJECT_SOURCE_DIR}/cmake/fake_owl_compile_frames.cmake
+                  ${CMAKE_CURRENT_SOURCE_DIR}/WebGPULibrary.js ${CMAKE_CURRENT_SOURCE_DIR}/WebGPUPost.js
+            DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/owl)
+    install(DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}/compat/emscripten
+            DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/owl/fakeOwl/compat)
+endif()
 
 if (FAKE_OWL_BACKEND STREQUAL "metal")
     install(PROGRAMS $<TARGET_FILE:fake_owl_air> DESTINATION ${CMAKE_INSTALL_BINDIR})

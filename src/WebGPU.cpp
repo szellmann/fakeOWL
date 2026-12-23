@@ -1,0 +1,787 @@
+// Copyright 2026 Stefan Zellmann
+// SPDX-License-Identifier: Apache-2.0
+
+// The WebGPU backend's host side: acceleration structures (Visionaray's
+// binary BVHs, which the device runtime traverses, see WebGPUDevice.cpp),
+// launches, and textures. The host is wasm32: its memory is mirrored to
+// the GPU for a launch, so the data structures here (WebGPUShared.h) are
+// used by the device where they are.
+
+#include <unistd.h>
+
+#include <algorithm>
+#include <cstdio>
+#include <cstring>
+#include <memory>
+#include <set>
+#include <string>
+#include <atomic>
+#include <cstdlib>
+#include <map>
+#include <vector>
+
+#include <visionaray/aligned_vector.h>
+#include <visionaray/bvh.h>
+#include <visionaray/detail/thread_pool.h>
+
+#include "Accel.h"
+#include "AnyHit.h"
+#include "Bounds.h"
+#include "ClosestHit.h"
+#include "Context.h"
+#include "Geom.h"
+#include "Intersect.h"
+#include "Logging.h"
+#include "Miss.h"
+#include "Module.h"
+#include "Params.h"
+#include "RayGen.h"
+#include "Texture.h"
+#include "TextureBackend.h"
+#include "Trace.h"
+#include "WebGPU.h"
+#include "WebGPUShared.h"
+
+// WebGPULibrary.js: WebGPU calls; they wait for the GPU (JSPI)
+extern "C"
+{
+    int fakeOwlGpuInit();
+    void fakeOwlGpuSetOptions(int debug, int tileMs, int tilePixels);
+    int fakeOwlGpuLoadModule(const char* wgsl);
+    int fakeOwlGpuCombineModules(const int* ids, int n, const uint32_t* programs, int numPrograms);
+    int fakeOwlGpuLaunch(int module, int entryPoint, uint32_t launch, uint32_t w, uint32_t h, uint32_t heapTop,
+                         uint32_t params, uint32_t paramsSize);
+}
+
+namespace fake
+{
+    namespace webgpu
+    {
+        using namespace visionaray;
+
+        static_assert(sizeof(TextureRef) == sizeof(fake::Texture::Reference), "TextureRef: see fake::Texture::Reference");
+
+        // Bounds of user geometry primitives while their BVH is built (by
+        // geom_id, then prim_id), for get_bounds()
+        static const std::vector<std::vector<aabb>>* userPrimBounds = nullptr;
+
+        inline aabb get_bounds(const UserPrim& prim)
+        {
+            return (*userPrimBounds)[prim.geom_id][prim.prim_id];
+        }
+
+        inline aabb get_bounds(const InstancePrim& inst)
+        {
+            return inst.bounds;
+        }
+
+        // Spatial splits (SBVH) are not used
+        inline void split_primitive(aabb&, aabb&, float, int, const UserPrim&)
+        {
+        }
+
+        inline void split_primitive(aabb&, aabb&, float, int, const InstancePrim&)
+        {
+        }
+
+        namespace
+        {
+            enum EntryPoint { EpLaunch = 0, EpBounds = 1 };
+
+            uint32_t address(const void* p)
+            {
+                return uint32_t(uintptr_t(p));
+            }
+
+            uint32_t programId(const Program* program)
+            {
+                return program != nullptr && program->isValid() ? uint32_t(uintptr_t(program->entryPointSym)) : 0;
+            }
+
+            // The GPU heap mirrors the host's memory up to the break
+            uint32_t heapTop()
+            {
+                return address(sbrk(0));
+            }
+
+            // OWL's 3x4 transforms are column-major, as mat4x3
+            mat4x3 toMat4x3(const float* m)
+            {
+                return mat4x3(vec3(m[0], m[1], m[2]), vec3(m[3], m[4], m[5]), vec3(m[6], m[7], m[8]),
+                              vec3(m[9], m[10], m[11]));
+            }
+
+            // a after b
+            mat4x3 compose(const mat4x3& a, const mat4x3& b)
+            {
+                mat3 la(a.col0, a.col1, a.col2);
+                return mat4x3(la * b.col0, la * b.col1, la * b.col2, la * b.col3 + a.col3);
+            }
+
+            mat4x3 invertAffine(const mat4x3& m)
+            {
+                mat3 a(m.col0, m.col1, m.col2);
+                mat3 inv = inverse(a);
+                return mat4x3(inv.col0, inv.col1, inv.col2, -(inv * m.col3));
+            }
+
+            aabb transformBounds(const aabb& b, const mat4x3& m)
+            {
+                aabb result;
+                result.invalidate();
+                for (int i = 0; i < 8; ++i)
+                {
+                    vec3 p((i & 1) ? b.max.x : b.min.x, (i & 2) ? b.max.y : b.min.y, (i & 4) ? b.max.z : b.min.z);
+                    result.insert(m.col0 * p.x + m.col1 * p.y + m.col2 * p.z + m.col3);
+                }
+                return result;
+            }
+
+            template <typename P>
+            bvh<P> buildBvh(aligned_vector<P>& prims, int maxLeafSize)
+            {
+                binned_sah_builder builder;
+                builder.enable_spatial_splits(false);
+                return builder.build(bvh<P>{}, prims.data(), prims.size(), maxLeafSize, maxLeafSize);
+            }
+        } // namespace
+
+        // A module's WGSL. The WebGPU state (device, modules, pipelines;
+        // WebGPULibrary.js) is per thread, as JavaScript's is per worker,
+        // and OWL calls come from several (a device's commits and its
+        // renderer may run on different ones): each thread loads the
+        // modules it launches into its own state, when it first does
+        struct ModuleData
+        {
+            std::string wgsl;
+            uint64_t serial = 0; // (addresses get reused)
+        };
+        std::atomic<uint64_t> moduleSerial{ 0 };
+
+        // The id of a module in this thread's WebGPU state (0 on errors)
+        int gpuModule(const ModuleData* md)
+        {
+            thread_local std::map<uint64_t, int> loaded;
+            auto it = loaded.find(md->serial);
+            if (it != loaded.end())
+                return it->second;
+            int id = 0;
+            if (loaded.empty()) // (this thread's first)
+            {
+                auto env = [](const char* name) { const char* v = std::getenv(name); return v ? std::atoi(v) : 0; };
+                fakeOwlGpuSetOptions(env("FAKE_OWL_DEBUG"), env("FAKE_OWL_TILE_MS"), env("FAKE_OWL_TILE_PIXELS"));
+            }
+            if (!fakeOwlGpuInit())
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: no WebGPU device";
+            else if ((id = fakeOwlGpuLoadModule(md->wgsl.c_str())) == 0)
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: could not create the module's pipelines";
+            loaded[md->serial] = id;
+            return id;
+        }
+
+        // Adds the GPU module of a program to modules, once
+        void addModule(std::vector<int>& modules, const Program* program)
+        {
+            if (program == nullptr || !program->isValid() || program->module == nullptr)
+                return;
+            auto* md = (const ModuleData*)program->module->handle;
+            int id = md != nullptr ? gpuModule(md) : 0;
+            if (id != 0 && std::find(modules.begin(), modules.end(), id) == modules.end())
+                modules.push_back(id);
+        }
+
+        void* loadModule(const char* wgsl)
+        {
+            if (!fakeOwlGpuInit())
+            {
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: no WebGPU device";
+                return nullptr;
+            }
+            ModuleData* md = new ModuleData;
+            md->wgsl = wgsl;
+            md->serial = ++moduleSerial;
+            if (gpuModule(md) == 0) // (checks it)
+            {
+                delete md;
+                return nullptr;
+            }
+            return md;
+        }
+
+        void releaseModule(void* handle)
+        {
+            delete (ModuleData*)handle;
+        }
+
+        // Runs a user geometry's bounds program on the GPU, for each of its
+        // primitives
+        static std::vector<aabb> computeBounds(const UserGeom* geom)
+        {
+            std::size_t primCount = geom->getPrimCount();
+            std::vector<aabb> result(primCount);
+            if (primCount == 0)
+                return result;
+
+            Bounds* bounds = geom->getBoundsProg();
+            ModuleData* md = bounds != nullptr && bounds->module != nullptr ? (ModuleData*)bounds->module->handle
+                                                                             : nullptr;
+            if (md == nullptr || programId(bounds) == 0)
+            {
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: no bounds program for user geometry";
+                return result;
+            }
+
+            std::vector<float> out(primCount * 6, 0.f);
+            Launch launch;
+            launch.kind = LkBounds;
+            launch.boundsProgram = programId(bounds);
+            launch.boundsData = geom->dataPtr;
+            launch.boundsOut = out.data();
+            launch.boundsCount = uint32_t(primCount);
+            int id = gpuModule(md);
+            if (id == 0)
+                return result;
+            if (!fakeOwlGpuLaunch(id, EpBounds, address(&launch), uint32_t(primCount), 1, heapTop(), 0, 0))
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: bounds program launch failed";
+
+            for (std::size_t i = 0; i < primCount; ++i)
+            {
+                const float* b = out.data() + i * 6;
+                result[i] = aabb(vec3(b[0], b[1], b[2]), vec3(b[3], b[4], b[5]));
+            }
+            return result;
+        }
+
+        // Acceleration structure of a group, and its traversable
+        class Accel : public fake::Accel
+        {
+        public:
+            Accel()
+            {
+                fake::Traversable traversable;
+                traversable.accessor = this;
+                traversableHandle = registerTraversable(traversable);
+                live().insert(this);
+            }
+
+            ~Accel()
+            {
+                live().erase(this);
+            }
+
+            // Registry entries may outlive their accels
+            static std::set<const Accel*>& live()
+            {
+                static std::set<const Accel*> accels;
+                return accels;
+            }
+
+            void reset(UserGeom** userGeoms, std::size_t numUserGeoms) override
+            {
+                clear();
+                geoms.assign(userGeoms, userGeoms + numUserGeoms);
+                kind = GkUser;
+            }
+
+            void reset(TrianglesGeom** triGeoms, std::size_t numTriGeoms) override
+            {
+                clear();
+                geoms.assign(triGeoms, triGeoms + numTriGeoms);
+                kind = GkTriangles;
+            }
+
+            void reset(fake::Accel::SP* children, unsigned* instIDs, float* transforms, std::size_t numChildren) override
+            {
+                clear();
+                this->children.assign(children, children + numChildren);
+                for (std::size_t i = 0; i < numChildren; ++i)
+                {
+                    this->instIDs.push_back(instIDs != nullptr ? instIDs[i] : unsigned(i));
+                    static const float I[12] = { 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f };
+                    this->transforms.push_back(toMat4x3(transforms != nullptr ? transforms + i * 12 : I));
+                }
+                kind = GkInstances;
+            }
+
+            void build() override
+            {
+                group = Group();
+                trianglesBvh = {};
+                trianglesCwbvh = {};
+                userBvh = {};
+                instances.clear();
+                instanceBounds.clear();
+                instancesBvh = {};
+
+                if (kind == GkTriangles)
+                    buildTriangles();
+                else if (kind == GkUser)
+                    buildUser();
+                else if (kind == GkInstances)
+                    flattenInstances();
+
+                if (group.kind == GkTriangles || group.kind == GkUser)
+                {
+                    // Traced directly: one instance of itself
+                    Instance self;
+                    self.group = &group;
+                    self.instID = ~0u;
+                    self.instIndex = 0;
+                    self.objectToWorld = self.worldToObject = mat4x3(mat3::identity(), vec3(0.f));
+                    instances.push_back(self);
+                    instanceBounds.push_back(group.bounds);
+                }
+                group.instanceData = instances.data();
+                group.numInstances = uint32_t(instances.size());
+                if (!instances.empty() && instances.size() <= MaxLinearInstances)
+                {
+                    // Few: traces loop over them
+                    if (group.kind == GkInstances)
+                    {
+                        group.bounds.invalidate();
+                        for (const aabb& b : instanceBounds)
+                            group.bounds.insert(b);
+                    }
+                }
+                else if (!instances.empty())
+                {
+                    aligned_vector<InstancePrim> prims(instances.size());
+                    for (std::size_t i = 0; i < instances.size(); ++i)
+                    {
+                        prims[i].geom_id = 0;
+                        prims[i].prim_id = unsigned(i);
+                        prims[i].bounds = instanceBounds[i];
+                    }
+                    // One instance per leaf: each costs a traversal of its
+                    // own BVH
+                    instancesBvh = buildBvh(prims, 1);
+                    group.instances = instancesBvh.ref();
+                    if (group.kind == GkInstances)
+                        group.bounds = instancesBvh.node(0).get_bounds();
+                }
+            }
+
+            void refit() override
+            {
+                build();
+            }
+
+            // Hit records per geometry and ray type, for a launch
+            // (and adds the GPU modules of the hit programs to modules,
+            // and their ids to programs)
+            void updateHitRecords(uint32_t numRayTypes, std::vector<int>& modules, std::vector<uint32_t>& programs)
+            {
+                hit.assign(std::max<std::size_t>(geoms.size() * numRayTypes, 1), HitRecord{});
+                group.anyHit = 0;
+                for (std::size_t g = 0; g < geoms.size(); ++g)
+                {
+                    const Geom* geom = geoms[g];
+                    for (uint32_t rt = 0; rt < numRayTypes; ++rt)
+                    {
+                        HitRecord& r = hit[g * numRayTypes + rt];
+                        r.sbtData = geom->dataPtr;
+                        r.closestHit = programId(geom->getClosestHitProg(int(rt)));
+                        r.anyHit = programId(geom->getAnyHitProg(int(rt)));
+                        group.anyHit |= r.anyHit != 0 ? 1u : 0u;
+                        if (kind == GkUser)
+                            r.intersection = programId(((const UserGeom*)geom)->getIntersectProg(int(rt)));
+                        programs.insert(programs.end(), { r.closestHit, r.anyHit, r.intersection });
+                        addModule(modules, geom->getClosestHitProg(int(rt)));
+                        addModule(modules, geom->getAnyHitProg(int(rt)));
+                        if (kind == GkUser)
+                            addModule(modules, ((const UserGeom*)geom)->getIntersectProg(int(rt)));
+                    }
+                }
+                group.hit = hit.data();
+            }
+
+            Group group;
+
+        private:
+            GroupKind kind = GkNone;
+            std::vector<Geom*> geoms;
+            std::vector<fake::Accel::SP> children;
+            std::vector<unsigned> instIDs;
+            std::vector<mat4x3> transforms;
+
+            bvh<TrianglePrim> trianglesBvh;
+            cwbvh<TrianglePrim> trianglesCwbvh;
+            bvh<UserPrim> userBvh;
+            // Where traces start (see Group): the flattened instances
+            aligned_vector<Instance> instances;
+            aligned_vector<aabb> instanceBounds;
+            bvh<InstancePrim> instancesBvh;
+            std::vector<HitRecord> hit;
+
+            void clear()
+            {
+                kind = GkNone;
+                geoms.clear();
+                children.clear();
+                instIDs.clear();
+                transforms.clear();
+            }
+
+            void buildTriangles()
+            {
+                aligned_vector<TrianglePrim> prims;
+                for (std::size_t g = 0; g < geoms.size(); ++g)
+                {
+                    TrianglesGeom* geom = (TrianglesGeom*)geoms[g];
+                    for (std::size_t i = 0; i < geom->getIndexCount(); ++i)
+                    {
+                        owl::vec3i index = geom->getIndex(i);
+                        owl::vec3f v1 = geom->getVertex(size_t(index.x));
+                        owl::vec3f v2 = geom->getVertex(size_t(index.y));
+                        owl::vec3f v3 = geom->getVertex(size_t(index.z));
+                        TrianglePrim t;
+                        t.v1 = vec3(v1.x, v1.y, v1.z);
+                        t.e1 = vec3(v2.x - v1.x, v2.y - v1.y, v2.z - v1.z);
+                        t.e2 = vec3(v3.x - v1.x, v3.y - v1.y, v3.z - v1.z);
+                        t.geom_id = unsigned(g);
+                        t.prim_id = unsigned(i);
+                        prims.push_back(t);
+                    }
+                }
+                if (prims.empty())
+                    return;
+                // (leaves of at most 3 triangles, as compressed wide nodes
+                // need)
+                trianglesBvh = buildBvh(prims, 3);
+                group.bounds = trianglesBvh.node(0).get_bounds();
+                trianglesCwbvh = {};
+                thread_pool pool(1); // (unused by the collapser)
+                cwbvh_collapser().collapse(trianglesBvh, trianglesCwbvh, pool);
+                trianglesBvh = {};
+                group.triangles = trianglesCwbvh.ref();
+                group.kind = GkTriangles;
+                group.numGeoms = uint32_t(geoms.size());
+            }
+
+            void buildUser()
+            {
+                std::vector<std::vector<aabb>> bounds(geoms.size());
+                aligned_vector<UserPrim> prims;
+                for (std::size_t g = 0; g < geoms.size(); ++g)
+                {
+                    bounds[g] = computeBounds((const UserGeom*)geoms[g]);
+                    for (std::size_t i = 0; i < bounds[g].size(); ++i)
+                    {
+                        UserPrim p;
+                        p.geom_id = unsigned(g);
+                        p.prim_id = unsigned(i);
+                        prims.push_back(p);
+                    }
+                }
+                if (prims.empty())
+                    return;
+                userPrimBounds = &bounds;
+                userBvh = buildBvh(prims, 1);
+                userPrimBounds = nullptr;
+                group.kind = GkUser;
+                group.user = userBvh.ref();
+                group.bounds = userBvh.node(0).get_bounds();
+                group.numGeoms = uint32_t(geoms.size());
+            }
+
+            // The instances of all levels below, with their transforms
+            // composed (see InstancePrim): children are built before their
+            // parents (as with OptiX)
+            void flattenInstances()
+            {
+                for (std::size_t i = 0; i < children.size(); ++i)
+                {
+                    const Accel* child = dynamic_cast<const Accel*>(children[i].get());
+                    if (child == nullptr || child->group.kind == GkNone)
+                        continue;
+                    const mat4x3& xfm = transforms[i];
+                    mat4x3 inv = invertAffine(xfm);
+                    if (child->group.kind == GkInstances)
+                    {
+                        for (const Instance& below : child->instances)
+                        {
+                            Instance inst = below;
+                            inst.objectToWorld = compose(xfm, below.objectToWorld);
+                            inst.worldToObject = compose(below.worldToObject, inv);
+                            instances.push_back(inst);
+                            instanceBounds.push_back(transformBounds(below.group->bounds, inst.objectToWorld));
+                        }
+                    }
+                    else
+                    {
+                        Instance inst;
+                        inst.group = &child->group;
+                        inst.instID = instIDs[i];
+                        inst.instIndex = unsigned(i);
+                        inst.objectToWorld = xfm;
+                        inst.worldToObject = inv;
+                        instances.push_back(inst);
+                        instanceBounds.push_back(transformBounds(child->group.bounds, xfm));
+                    }
+                }
+                if (!instances.empty())
+                    group.kind = GkInstances;
+            }
+        };
+
+        // The module of a launch with programs of several modules (ids: of
+        // the GPU modules, the ray generation program's first), made once
+        // per set of modules
+        // (with dispatch of only the programs the launch uses)
+        static int combinedModule(const std::vector<int>& ids, std::vector<uint32_t> programs)
+        {
+            if (ids.size() == 1)
+                return ids[0];
+            std::sort(programs.begin(), programs.end());
+            programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
+            programs.erase(std::remove(programs.begin(), programs.end(), 0u), programs.end());
+            thread_local std::map<std::pair<std::vector<int>, std::vector<uint32_t>>, int> combined; // (see ModuleData)
+            auto key = std::make_pair(ids, programs);
+            auto it = combined.find(key);
+            if (it != combined.end())
+                return it->second;
+            int id = fakeOwlGpuCombineModules(ids.data(), int(ids.size()), programs.data(), int(programs.size()));
+            if (id == 0)
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: cannot combine the programs' modules";
+            combined[key] = id;
+            return id;
+        }
+
+        void launch(Module* module, RayGen* rayGen, int w, int h, Params* params)
+        {
+            ModuleData* md = (ModuleData*)module->handle;
+            if (md == nullptr || w <= 0 || h <= 0)
+                return;
+
+            Launch launch;
+            launch.kind = LkRays;
+            launch.rayGen.sbtData = rayGen->dataPtr;
+            launch.rayGen.programId = programId(rayGen);
+            int rayGenModule = gpuModule(md);
+            if (rayGenModule == 0)
+                return;
+            std::vector<int> modules{ rayGenModule };
+            std::vector<uint32_t> programs{ launch.rayGen.programId };
+
+            // Miss programs, one per ray type
+            std::vector<Record> miss;
+            for (int i = 0; module->haveMissProg(i); ++i)
+            {
+                Miss* m = module->getMissProg(i);
+                miss.push_back(m != nullptr ? Record{ m->dataPtr, programId(m) } : Record{});
+                programs.push_back(miss.back().programId);
+                addModule(modules, m);
+            }
+            launch.miss = miss.data();
+            launch.numMiss = uint32_t(miss.size());
+
+            // Groups, by traversable index, with this launch's hit records
+            launch.numRayTypes = uint32_t(std::max(rayGen->getContext()->getRayTypeCount(), 1));
+            std::size_t numTraversables = getNumTraversables();
+            const fake::Traversable* traversables = getTraversableList();
+            std::vector<const Group*> groups(std::max<std::size_t>(numTraversables, 1), nullptr);
+            for (std::size_t i = 0; i < numTraversables; ++i)
+            {
+                Accel* a = (Accel*)traversables[i].accessor;
+                if (a == nullptr || !Accel::live().count(a))
+                    continue;
+                a->updateHitRecords(launch.numRayTypes, modules, programs);
+                groups[i] = &a->group;
+            }
+            launch.traversables = groups.data();
+            launch.numTraversables = uint32_t(numTraversables);
+
+            uint32_t paramsData = params != nullptr ? address(params->dataPtr) : 0;
+            uint32_t paramsSize = params != nullptr ? uint32_t(params->sizeOfVarStruct) : 0;
+            int gpuModule = combinedModule(modules, programs);
+            if (gpuModule == 0)
+                return;
+            if (!fakeOwlGpuLaunch(gpuModule, EpLaunch, address(&launch), uint32_t(w), uint32_t(h), heapTop(),
+                                  paramsData, paramsSize))
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: launch failed";
+        }
+
+        //--- textures --------------------------------------------------
+
+        // Texels are kept in host memory, where the device samples them
+        // (WebGPUDevice.cpp)
+        class TextureStorage : public fake::TextureStorage
+        {
+        public:
+            const void* accessor() const override
+            {
+                return desc.texels != nullptr ? &desc : nullptr;
+            }
+
+            TextureDesc desc = {};
+            std::vector<uint8_t> texels;
+        };
+
+        static int cudaAddressMode(OWLTextureAddressMode mode)
+        {
+            switch (mode)
+            {
+            case OWL_TEXTURE_WRAP:
+                return cudaAddressModeWrap;
+            case OWL_TEXTURE_MIRROR:
+                return cudaAddressModeMirror;
+            case OWL_TEXTURE_BORDER:
+                return cudaAddressModeBorder;
+            default:
+                return cudaAddressModeClamp;
+            }
+        }
+
+        static std::shared_ptr<fake::TextureStorage> createTextureStorage(
+                OWLTexelFormat texelFormat, uint32_t dims, uint32_t w, uint32_t h, uint32_t d, const void* texels,
+                OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
+                OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
+        {
+            auto storage = std::make_shared<TextureStorage>();
+            TextureDesc& t = storage->desc;
+            size_t texelSize;
+            switch (texelFormat)
+            {
+            case OWL_TEXEL_FORMAT_RGBA8:
+                t.format = TfRGBA8;
+                texelSize = 4;
+                break;
+            case OWL_TEXEL_FORMAT_RGBA32F:
+                t.format = TfRGBA32F;
+                texelSize = 16;
+                break;
+            case OWL_TEXEL_FORMAT_R8:
+                t.format = TfR8;
+                texelSize = 1;
+                break;
+            case OWL_TEXEL_FORMAT_R32F:
+                t.format = TfR32F;
+                texelSize = 4;
+                break;
+            default:
+                FAKE_LOG(fake::logging::Level::Warning) << "WebGPU backend: texel format " << texelFormat
+                                                        << " not supported";
+                return storage;
+            }
+            w = std::max(w, 1u);
+            h = std::max(h, 1u);
+            d = std::max(d, 1u);
+            t.dims = dims;
+            t.size[0] = w;
+            t.size[1] = h;
+            t.size[2] = d;
+            t.rowPitch = uint32_t(w * texelSize);
+            t.linear = filterMode == OWL_TEXTURE_LINEAR;
+            t.normalized = 1;
+            t.srgb = colorSpace == OWL_COLOR_SPACE_SRGB;
+            for (int i = 0; i < 3; ++i)
+                t.addressMode[i] = uint32_t(cudaAddressMode(addressMode));
+
+            size_t srcPitch = linePitchInBytes != 0 ? linePitchInBytes : t.rowPitch;
+            storage->texels.resize(size_t(t.rowPitch) * h * d);
+            if (texels != nullptr)
+                for (size_t row = 0; row < size_t(h) * d; ++row)
+                    std::memcpy(storage->texels.data() + row * t.rowPitch, (const uint8_t*)texels + row * srcPitch,
+                                t.rowPitch);
+            t.texels = storage->texels.data();
+            return storage;
+        }
+
+        // CUDA arrays: float texels; texture objects sample them as they
+        // are when created
+        class ArrayStorage : public fake::ArrayStorage
+        {
+        public:
+            ArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
+                : channels(numFloatChannels)
+                , width(width)
+                , height(std::max<size_t>(height, 1))
+                , texels(numFloatChannels * width * std::max<size_t>(height, 1))
+            {
+            }
+
+            char* data() override
+            {
+                return (char*)texels.data();
+            }
+
+            const void* createAccessor(const cudaTextureDesc& desc) override
+            {
+                auto t = std::make_unique<TextureDesc>();
+                t->format = TfFloat;
+                t->channels = channels;
+                t->dims = height <= 1 ? 1 : 2;
+                t->size[0] = uint32_t(width);
+                t->size[1] = uint32_t(height);
+                t->size[2] = 1;
+                t->rowPitch = uint32_t(width * channels * sizeof(float));
+                t->linear = desc.filterMode == cudaFilterModeLinear;
+                t->normalized = desc.normalizedCoords != 0;
+                t->srgb = 0;
+                for (int i = 0; i < 3; ++i)
+                    t->addressMode[i] = uint32_t(desc.addressMode[i]);
+                t->texels = (const uint8_t*)texels.data();
+                accessors.push_back(std::move(t));
+                return accessors.back().get();
+            }
+
+        private:
+            unsigned channels;
+            size_t width, height;
+            std::vector<float> texels;
+            std::vector<std::unique_ptr<TextureDesc>> accessors;
+        };
+    } // webgpu
+
+    Accel::SP createAccel()
+    {
+        return std::make_shared<webgpu::Accel>();
+    }
+
+    std::shared_ptr<TextureStorage> createTextureStorage(
+            OWLTexelFormat texelFormat, uint32_t size_x, uint32_t size_y, const void* texels,
+            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode, OWLTextureColorSpace colorSpace,
+            uint32_t linePitchInBytes)
+    {
+        return webgpu::createTextureStorage(texelFormat, 2, size_x, size_y, 1, texels, filterMode, addressMode,
+                                            colorSpace, linePitchInBytes);
+    }
+
+    std::shared_ptr<TextureStorage> createTextureStorage(
+            OWLTexelFormat texelFormat, uint32_t size_x, uint32_t size_y, uint32_t size_z, const void* texels,
+            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode, OWLTextureColorSpace colorSpace,
+            uint32_t linePitchInBytes)
+    {
+        return webgpu::createTextureStorage(texelFormat, 3, size_x, size_y, size_z, texels, filterMode, addressMode,
+                                            colorSpace, linePitchInBytes);
+    }
+
+    std::unique_ptr<ArrayStorage> createArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
+    {
+        if (numFloatChannels < 1 || numFloatChannels > 4)
+            return nullptr;
+        return std::make_unique<webgpu::ArrayStorage>(numFloatChannels, width, height);
+    }
+
+    // Device code runs on the GPU only: the host-side sampling functions
+    // are not used
+    void sampleTexture1D(float4& result, cudaTextureObject_t, float)
+    {
+        result = { 0.f, 0.f, 0.f, 0.f };
+    }
+
+    void sampleTexture2D(float4& result, cudaTextureObject_t, float, float)
+    {
+        result = { 0.f, 0.f, 0.f, 0.f };
+    }
+
+    void sampleTexture3D(float& result, cudaTextureObject_t, float, float, float)
+    {
+        result = 0.f;
+    }
+
+    void sampleTexture3D(float4& result, cudaTextureObject_t, float, float, float)
+    {
+        result = { 0.f, 0.f, 0.f, 0.f };
+    }
+} // fake

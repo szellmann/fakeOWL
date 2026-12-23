@@ -21,6 +21,8 @@
 #include "EmbreeTrace.h"
 #elif defined(FAKE_OWL_BACKEND_METAL)
 #include "MetalTrace.h"
+#elif defined(FAKE_OWL_BACKEND_WEBGPU)
+#include "WebGPUTrace.h"
 #else
 #error "No backend selected, set FAKE_OWL_BACKEND in CMake"
 #endif

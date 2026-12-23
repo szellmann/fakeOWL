@@ -10,6 +10,9 @@
 #ifdef FAKE_OWL_BACKEND_METAL
 #include "Metal.h"
 #endif
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+#include "WebGPU.h"
+#endif
 #include "Module.h"
 #include "Params.h"
 #include "ProgramCalls.h"
@@ -43,6 +46,10 @@ namespace fake
 
 #ifdef FAKE_OWL_BACKEND_METAL
         metal::launch(module, this, dims, 1, params);
+        return;
+#endif
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+        webgpu::launch(module, this, dims, 1, params);
         return;
 #endif
 
@@ -103,6 +110,10 @@ namespace fake
 
 #ifdef FAKE_OWL_BACKEND_METAL
         metal::launch(module, this, w, h, params);
+        return;
+#endif
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+        webgpu::launch(module, this, w, h, params);
         return;
 #endif
 

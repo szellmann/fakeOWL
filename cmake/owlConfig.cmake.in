@@ -17,6 +17,21 @@ if (FAKE_OWL_BACKEND STREQUAL "metal")
       "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl/fakeOwl" CACHE INTERNAL "")
 endif()
 
+if (FAKE_OWL_BACKEND STREQUAL "webgpu")
+  get_filename_component(FAKE_OWL_WGSL_EXECUTABLE
+      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_BINDIR@/fake_owl_wgsl" ABSOLUTE CACHE)
+  set(FAKE_OWL_WEBGPU_RUNTIME "${CMAKE_CURRENT_LIST_DIR}/WebGPURuntime.wgsl" CACHE INTERNAL "")
+  set(FAKE_OWL_WEBGPU_DEVICE_RUNTIME "${CMAKE_CURRENT_LIST_DIR}/fakeOwlWebGPUDevice.o" CACHE INTERNAL "")
+  set(FAKE_OWL_INCLUDE_DIRS "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@"
+      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl"
+      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl/fakeOwl" CACHE INTERNAL "")
+  # Link options of the executable that runs programs: the backend's
+  # WebGPU calls, which wait for the GPU (JSPI). An executable that loads
+  # fakeOwl in a side module (MAIN_MODULE) links them itself.
+  set(FAKE_OWL_WEBGPU_LINK_OPTIONS
+      "SHELL:--js-library ${CMAKE_CURRENT_LIST_DIR}/WebGPULibrary.js" -sJSPI CACHE INTERNAL "")
+endif()
+
 include(CMakeFindDependencyMacro)
 
 set(CMAKE_MODULE_PATH_TMP ${CMAKE_MODULE_PATH})
@@ -24,6 +39,13 @@ unset(CMAKE_MODULE_PATH)
 
 include("${CMAKE_CURRENT_LIST_DIR}/owl_Exports.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/configure_fake_owl.cmake")
+
+if (FAKE_OWL_BACKEND STREQUAL "webgpu" AND TARGET owl::owl)
+  # (files written by programs become downloads on the page)
+  target_link_options(owl::owl INTERFACE ${FAKE_OWL_WEBGPU_LINK_OPTIONS}
+      "SHELL:--post-js ${CMAKE_CURRENT_LIST_DIR}/WebGPUPost.js"
+      -sALLOW_MEMORY_GROWTH=1 -sMAXIMUM_MEMORY=2GB -sSTACK_SIZE=1MB -sEXIT_RUNTIME=1)
+endif()
 
 check_required_components("owl")
 
