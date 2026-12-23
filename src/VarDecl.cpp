@@ -182,7 +182,19 @@ namespace fake
         if (var.name == nullptr)
             return;
 
-        std::memcpy((uint8_t*)dataPtr + var.offset, &ui1, GetDataTypeInfo(var.type).sizeInBytes);
+        std::size_t size = GetDataTypeInfo(var.type).sizeInBytes;
+        // OWL_ULONG is OWL_RAW_POINTER, too, which samples set pointers
+        // with: where host pointers are smaller than 8 bytes (wasm32), the
+        // struct member may be a pointer, so values that fit into one are
+        // written with a pointer's size (the rest of a 64-bit member is
+        // left as it is, usually 0)
+        if (var.type == OWL_ULONG && sizeof(void*) < sizeof(uint64_t) && (ui1 >> (8 * sizeof(void*))) == 0)
+        {
+            uintptr_t p = uintptr_t(ui1);
+            std::memcpy((uint8_t*)dataPtr + var.offset, &p, sizeof(p));
+            return;
+        }
+        std::memcpy((uint8_t*)dataPtr + var.offset, &ui1, size);
     }
 
     void VarDecl::set(const char* name, uint64_t ui1, uint64_t ui2)
@@ -261,6 +273,16 @@ namespace fake
         std::memcpy((uint8_t*)dataPtr + var.offset, ffff, GetDataTypeInfo(var.type).sizeInBytes);
     }
 
+    // Pointer variables are 8 bytes, as device pointers in OWL, but the
+    // structs they are in are laid out by the host compiler: where host
+    // pointers are smaller (wasm32), only that many bytes are written, so
+    // the next member is left as it is
+    void VarDecl::setPointerBytes(const OWLVarDecl& var, const void* pointer)
+    {
+        std::memcpy((uint8_t*)dataPtr + var.offset, &pointer,
+                    std::min(sizeof(pointer), GetDataTypeInfo(var.type).sizeInBytes));
+    }
+
     void VarDecl::set(const char* name, const void* pointer)
     {
         OWLVarDecl var = findVariable(name);
@@ -271,7 +293,7 @@ namespace fake
         if (var.type >= OWL_USER_TYPE_BEGIN)
             std::memcpy((uint8_t*)dataPtr + var.offset, pointer, GetDataTypeInfo(var.type).sizeInBytes);
         else // OWL_RAW_POINTER (a.k.a. OWL_ULONG)
-            std::memcpy((uint8_t*)dataPtr + var.offset, &pointer, GetDataTypeInfo(var.type).sizeInBytes);
+            setPointerBytes(var, pointer);
     }
 
     void VarDecl::set(const char* name, Buffer* buffer)
@@ -282,7 +304,7 @@ namespace fake
             return;
 
         if (buffer != nullptr)
-            std::memcpy((uint8_t*)dataPtr + var.offset, &buffer->dataPtr, GetDataTypeInfo(var.type).sizeInBytes);
+            setPointerBytes(var, buffer->dataPtr);
         else
             std::memset((uint8_t*)dataPtr + var.offset, 0, GetDataTypeInfo(var.type).sizeInBytes);
     }

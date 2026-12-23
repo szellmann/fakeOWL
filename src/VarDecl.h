@@ -70,6 +70,7 @@ namespace fake
         void set(const char* varName, Texture* texture);
     protected:
         OWLVarDecl findVariable(const char* name);
+        void setPointerBytes(const OWLVarDecl& var, const void* pointer);
 
     };
 

@@ -19,11 +19,19 @@
 
 namespace fake
 {
-    static Traversable traversables[1<<24];
+    // Handles point into the array, which must not move; natively it is
+    // virtual memory until used, in wasm32 (Emscripten builds) it is not
+#ifdef __EMSCRIPTEN__
+    static constexpr std::size_t MaxTraversables = 1 << 16;
+#else
+    static constexpr std::size_t MaxTraversables = 1 << 24;
+#endif
+    static Traversable traversables[MaxTraversables];
     static std::size_t numTraversables = 0;
 
     TraversableHandle registerTraversable(Traversable traversable)
     {
+        assert(numTraversables < MaxTraversables);
         traversable.handle = { nullptr, &traversables[0], (uint64_t)numTraversables };
         traversables[numTraversables++] = traversable;
         return traversable.handle;

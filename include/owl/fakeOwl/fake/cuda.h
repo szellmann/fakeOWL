@@ -3,7 +3,7 @@
 
 #pragma once
 
-#if !defined(__aarch64__)
+#if !defined(__aarch64__) && !defined(__EMSCRIPTEN__)
 #ifdef _MSC_VER
 # include <intrin.h>
 #else
@@ -107,7 +107,9 @@ inline uint64_t clock64()
 #else
 inline uint64_t clock64()
 {
-#if defined(__aarch64__)
+#if defined(__EMSCRIPTEN__)
+    return uint64_t(__builtin_readcyclecounter());
+#elif defined(__aarch64__)
     uint64_t cnt;
     asm volatile("mrs %0, cntvct_el0" : "=r" (cnt));
     return cnt;
