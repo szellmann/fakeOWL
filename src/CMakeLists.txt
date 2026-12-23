@@ -143,6 +143,7 @@ elseif (FAKE_OWL_BACKEND STREQUAL "webgpu")
     )
     set(BACKEND_SOURCES
         WebGPU.cpp
+        compat/emscripten/semaphore.cpp
     )
     set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_WEBGPU)
     set(BACKEND_INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/submodules/visionaray/include)

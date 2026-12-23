@@ -726,7 +726,8 @@ namespace fake
                 trianglesBvh = buildBvh(prims, 3);
                 group.bounds = trianglesBvh.node(0).get_bounds();
                 trianglesCwbvh = {};
-                thread_pool pool(1); // (unused by the collapser)
+                thread_pool pool(0); // (unused by the collapser: no threads, which wasm32 builds
+                                     // without pthreads could not start)
                 cwbvh_collapser().collapse(trianglesBvh, trianglesCwbvh, pool);
                 trianglesBvh = {};
                 group.triangles = trianglesCwbvh.ref();
