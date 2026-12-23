@@ -7,6 +7,7 @@
 #include <set>
 
 #include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/StringExtras.h>
 #include <llvm/Config/llvm-config.h>
 #include <llvm/Analysis/CGSCCPassManager.h>
 #include <llvm/Analysis/LoopAnalysisManager.h>
