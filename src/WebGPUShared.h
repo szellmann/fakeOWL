@@ -110,7 +110,15 @@ namespace fake
             visionaray::bvh_ref_t<InstancePrim> instances{}; // (none: up to MaxLinearInstances)
             const Instance* instanceData = nullptr;
             uint32_t numInstances = 0;
+            // Instance groups of only triangle groups may have one BVH over
+            // the triangles of all instances, in world space, which traces
+            // traverse instead of the instances' BVHs (see WebGPU.cpp). Its
+            // triangles' geom_id: the instance's index (into instanceData)
+            // << FlatInstanceShift, and the geometry's index in its group
+            visionaray::bvh_ref_t<TrianglePrim, TriangleNode> flat{};
         };
+
+        enum { FlatInstanceShift = 16 };
 
         // Texels as the device samples them
         enum TexelFormat : uint32_t { TfRGBA8, TfRGBA32F, TfR8, TfR32F, TfFloat };

@@ -216,6 +216,9 @@ namespace
     {
         const Group* group;
         Trav* tv;
+        // traversing a flattened BVH (Group::flat): the instances, which
+        // its triangles' geom_id refer to (group is theirs then)
+        const Instance* flat = nullptr;
 
         using basic_intersector<GeomIntersector>::operator();
 
@@ -238,6 +241,17 @@ namespace
                 return hr;
             }
 
+            // the triangle's group, instance and geometry
+            const Group* grp = group;
+            const Instance* inst = tv->inst;
+            unsigned geom = tri.geom_id;
+            if (flat != nullptr)
+            {
+                inst = flat + (tri.geom_id >> FlatInstanceShift);
+                grp = (const Group*)uintptr_t(fakeOwlHeapWord(&inst->group));
+                geom = tri.geom_id & ((1u << FlatInstanceShift) - 1u);
+            }
+
             vec3 n = cross(tri.e1, tri.e2);
             unsigned hitKind = dot(n, -r.dir) >= 0.f ? 0xFE : 0xFF;
             if (((tv->rayFlags & RayFlagCullBackFacing) && hitKind == 0xFF)
@@ -247,15 +261,22 @@ namespace
                 return hr;
             }
 
-            if (group->anyHit && !(tv->rayFlags & RayFlagDisableAnyHit))
+            if (grp->anyHit && !(tv->rayFlags & RayFlagDisableAnyHit))
             {
                 // any-hit programs see the candidate through the State
                 State* s = S();
+                if (flat != nullptr)
+                {
+                    // (the ray in the instance's space, see traverseInstance)
+                    const mat4x3 worldToObject = heapLoad(inst->worldToObject);
+                    s->objectOrigin = xfmPoint(worldToObject, r.ori);
+                    s->objectDir = xfmVector(worldToObject, r.dir);
+                }
                 Hit& cand = s->cur;
-                cand.rec = hitRecord(*group, tri.geom_id);
-                cand.inst = tv->inst;
+                cand.rec = hitRecord(*grp, geom);
+                cand.inst = inst;
                 cand.primID = tri.prim_id;
-                cand.geomIndex = tri.geom_id;
+                cand.geomIndex = geom;
                 cand.hitKind = hitKind;
                 cand.t = hr.t;
                 cand.u = hr.u;
@@ -276,10 +297,10 @@ namespace
             tv->u = hr.u;
             tv->v = hr.v;
             tv->primID = tri.prim_id;
-            tv->geomIndex = tri.geom_id;
+            tv->geomIndex = geom;
             tv->hitKind = hitKind;
-            tv->hitInst = tv->inst;
-            tv->hitGroup = group;
+            tv->hitInst = inst;
+            tv->hitGroup = grp;
             if (tv->rayFlags & RayFlagTerminateOnFirstHit)
                 tv->terminated = true;
             return hr;
@@ -343,6 +364,11 @@ namespace
         GeomIntersector isect;
         isect.group = g;
         isect.tv = &tv;
+        // Rays that terminate on the first hit (shadow rays) leave the BVH
+        // there, instead of visiting the nodes closer than it, too: the
+        // intersectors report only hits that count (any-hit programs
+        // accepted them), as OptiX terminates on the first of those
+        const bool firstHit = (tv.rayFlags & RayFlagTerminateOnFirstHit) != 0;
         if (g->kind == GkTriangles)
         {
             if (g->anyHit)
@@ -351,16 +377,25 @@ namespace
                 S()->objectDir = ir.dir;
             }
 #if FAKE_OWL_WEBGPU_CWBVH
-            intersect_ray1_cwbvh<detail::ClosestHit>(ir, g->triangles, isect);
+            if (firstHit)
+                intersect_ray1_cwbvh<detail::AnyHit>(ir, g->triangles, isect);
+            else
+                intersect_ray1_cwbvh<detail::ClosestHit>(ir, g->triangles, isect);
 #else
-            intersect<detail::ClosestHit>(ir, g->triangles, isect);
+            if (firstHit)
+                intersect<detail::AnyHit>(ir, g->triangles, isect);
+            else
+                intersect<detail::ClosestHit>(ir, g->triangles, isect);
 #endif
         }
         else if (g->kind == GkUser)
         {
             S()->objectOrigin = ir.ori; // (for intersection programs)
             S()->objectDir = ir.dir;
-            intersect<detail::ClosestHit>(ir, g->user, isect);
+            if (firstHit)
+                intersect<detail::AnyHit>(ir, g->user, isect);
+            else
+                intersect<detail::ClosestHit>(ir, g->user, isect);
         }
     }
 
@@ -486,7 +521,26 @@ extern "C" void fakeOwlTrace(uint64_t traversable,
         r.dir = vec3(dx, dy, dz);
         r.tmin = tmin;
         r.tmax = tmax;
-        if (g->numInstances <= MaxLinearInstances)
+        if (g->flat.num_nodes() != 0)
+        {
+            // one BVH over the triangles of all instances, in world space
+            GeomIntersector isect;
+            isect.group = nullptr;
+            isect.tv = &tv;
+            isect.flat = g->instanceData;
+#if FAKE_OWL_WEBGPU_CWBVH
+            if (rayFlags & RayFlagTerminateOnFirstHit) // (see traverseInstance)
+                intersect_ray1_cwbvh<detail::AnyHit>(r, g->flat, isect);
+            else
+                intersect_ray1_cwbvh<detail::ClosestHit>(r, g->flat, isect);
+#else
+            if (rayFlags & RayFlagTerminateOnFirstHit)
+                intersect<detail::AnyHit>(r, g->flat, isect);
+            else
+                intersect<detail::ClosestHit>(r, g->flat, isect);
+#endif
+        }
+        else if (g->numInstances <= MaxLinearInstances)
         {
             for (unsigned i = 0; i < g->numInstances && !tv.terminated; ++i)
                 traverseInstance(g->instanceData[i], r, tv);

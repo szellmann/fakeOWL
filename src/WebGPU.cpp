@@ -567,6 +567,10 @@ namespace fake
                 instances.clear();
                 instanceBounds.clear();
                 instancesBvh = {};
+                flatBvh = {};
+#if FAKE_OWL_WEBGPU_CWBVH
+                flatCwbvh = {};
+#endif
 
                 if (kind == GkTriangles)
                     buildTriangles();
@@ -574,6 +578,10 @@ namespace fake
                     buildUser();
                 else if (kind == GkInstances)
                     flattenInstances();
+                // (rebuilt after at most one launch with the flattened BVH)
+                rebuiltSoon = flattened && launchesSinceBuild <= 1 ? rebuiltSoon + 1 : 0;
+                flattened = false;
+                launchesSinceBuild = 0;
 
                 if (group.kind == GkTriangles || group.kind == GkUser)
                 {
@@ -635,6 +643,29 @@ namespace fake
                 build();
             }
 
+            // Before a launch: groups of instances get their flattened BVH
+            // (see buildFlat) at their first launch after a build, or, once
+            // they were rebuilt right after it twice (animated), at their
+            // second: those rebuilt for each launch don't pay for building it
+            void beforeLaunch()
+            {
+                const unsigned at = rebuiltSoon >= 2 ? 1 : 0;
+                if (launchesSinceBuild++ != at || group.kind != GkInstances)
+                    return;
+                flattened = true;
+                buildFlat();
+                if (group.flat.num_nodes() == 0)
+                    return;
+#if FAKE_OWL_WEBGPU_CWBVH
+                changedData(flatCwbvh.nodes());
+                changedData(flatCwbvh.primitives());
+#else
+                changedData(flatBvh.nodes());
+                changedData(flatBvh.primitives());
+#endif
+                memoryChanged(&group, sizeof(group));
+            }
+
             // Hit records per geometry and ray type, for a launch
             // (and adds the GPU modules of the hit programs to modules,
             // and their ids to programs)
@@ -672,6 +703,9 @@ namespace fake
 
         private:
             GroupKind kind = GkNone;
+            unsigned launchesSinceBuild = 0;
+            unsigned rebuiltSoon = 0;
+            bool flattened = false;
             std::vector<Geom*> geoms;
             std::vector<fake::Accel::SP> children;
             std::vector<unsigned> instIDs;
@@ -686,6 +720,11 @@ namespace fake
             aligned_vector<Instance> instances;
             aligned_vector<aabb> instanceBounds;
             bvh<InstancePrim> instancesBvh;
+            // the triangles of all instances, in world space (see Group::flat)
+            bvh<TrianglePrim> flatBvh;
+#if FAKE_OWL_WEBGPU_CWBVH
+            cwbvh<TrianglePrim> flatCwbvh;
+#endif
             std::vector<HitRecord> hit;
 
             void clear()
@@ -720,24 +759,94 @@ namespace fake
                 }
                 if (prims.empty())
                     return;
-                // (leaves of at most 3 triangles, as compressed wide nodes
-                // need)
 #if FAKE_OWL_WEBGPU_CWBVH
-                trianglesBvh = buildBvh(prims, 3);
-                group.bounds = trianglesBvh.node(0).get_bounds();
-                trianglesCwbvh = {};
-                thread_pool pool(0); // (unused by the collapser: no threads, which wasm32 builds
-                                     // without pthreads could not start)
-                cwbvh_collapser().collapse(trianglesBvh, trianglesCwbvh, pool);
-                trianglesBvh = {};
-                group.triangles = trianglesCwbvh.ref();
+                group.triangles = buildTriangleBvh(prims, trianglesBvh, trianglesCwbvh, group.bounds);
 #else
-                trianglesBvh = buildBvh(prims, 4);
-                group.bounds = trianglesBvh.node(0).get_bounds();
-                group.triangles = trianglesBvh.ref();
+                group.triangles = buildTriangleBvh(prims, trianglesBvh, group.bounds);
 #endif
                 group.kind = GkTriangles;
                 group.numGeoms = uint32_t(geoms.size());
+            }
+
+            // A BVH over triangles, as traces traverse them
+#if FAKE_OWL_WEBGPU_CWBVH
+            static bvh_ref_t<TrianglePrim, TriangleNode> buildTriangleBvh(aligned_vector<TrianglePrim>& prims,
+                                                                         bvh<TrianglePrim>& binary,
+                                                                         cwbvh<TrianglePrim>& wide, aabb& bounds)
+            {
+                // (leaves of at most 3 triangles, as compressed wide nodes
+                // need)
+                binary = buildBvh(prims, 3);
+                bounds = binary.node(0).get_bounds();
+                wide = {};
+                thread_pool pool(0); // (unused by the collapser: no threads, which wasm32 builds
+                                     // without pthreads could not start)
+                cwbvh_collapser().collapse(binary, wide, pool);
+                binary = {};
+                return wide.ref();
+            }
+#else
+            static bvh_ref_t<TrianglePrim, TriangleNode> buildTriangleBvh(aligned_vector<TrianglePrim>& prims,
+                                                                         bvh<TrianglePrim>& binary, aabb& bounds)
+            {
+                binary = buildBvh(prims, 4);
+                bounds = binary.node(0).get_bounds();
+                return binary.ref();
+            }
+#endif
+
+            // Instances of triangle groups overlap, and traces traverse the
+            // BVH of each instance whose bounds they reach: with one BVH over
+            // the triangles of all instances, in world space, they traverse
+            // one. (Not with transforms that mirror, under which the faces'
+            // sides would change, nor with too many triangles to build a BVH
+            // over in time: FAKE_OWL_FLATTEN=<max. triangles>, 0: never)
+            void buildFlat()
+            {
+                if (instances.size() < 2)
+                    return;
+                std::size_t maxTriangles = 2000000;
+                if (const char* e = std::getenv("FAKE_OWL_FLATTEN"))
+                    maxTriangles = std::size_t(std::strtoull(e, nullptr, 10));
+                if (instances.size() >= (1u << (32 - FlatInstanceShift)))
+                    return;
+                std::size_t total = 0;
+                for (const Instance& inst : instances)
+                {
+                    const Group* g = inst.group;
+                    if (g->kind != GkTriangles || g->numGeoms > (1u << FlatInstanceShift))
+                        return;
+                    const mat4x3& m = inst.objectToWorld;
+                    if (dot(m.col0, cross(m.col1, m.col2)) <= 0.f)
+                        return;
+                    total += g->triangles.num_primitives();
+                    if (total > maxTriangles)
+                        return;
+                }
+                aligned_vector<TrianglePrim> prims;
+                prims.reserve(total);
+                for (std::size_t i = 0; i < instances.size(); ++i)
+                {
+                    const Instance& inst = instances[i];
+                    const mat4x3& m = inst.objectToWorld;
+                    const bvh_ref_t<TrianglePrim, TriangleNode>& tris = inst.group->triangles;
+                    for (std::size_t j = 0; j < tris.num_primitives(); ++j)
+                    {
+                        const TrianglePrim& t = tris.primitive(j);
+                        TrianglePrim w = t;
+                        w.v1 = m.col0 * t.v1.x + m.col1 * t.v1.y + m.col2 * t.v1.z + m.col3;
+                        w.e1 = m.col0 * t.e1.x + m.col1 * t.e1.y + m.col2 * t.e1.z;
+                        w.e2 = m.col0 * t.e2.x + m.col1 * t.e2.y + m.col2 * t.e2.z;
+                        w.geom_id = (unsigned(i) << FlatInstanceShift) | t.geom_id;
+                        prims.push_back(w);
+                    }
+                }
+                aabb bounds;
+#if FAKE_OWL_WEBGPU_CWBVH
+                group.flat = buildTriangleBvh(prims, flatBvh, flatCwbvh, bounds);
+#else
+                group.flat = buildTriangleBvh(prims, flatBvh, bounds);
+#endif
             }
 
             void buildUser()
@@ -867,6 +976,7 @@ namespace fake
                 Accel* a = (Accel*)traversables[i].accessor;
                 if (a == nullptr || !Accel::live().count(a))
                     continue;
+                a->beforeLaunch();
                 a->updateHitRecords(launch.numRayTypes, modules, programs);
                 groups[i] = &a->group;
             }
