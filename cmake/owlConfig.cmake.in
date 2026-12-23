@@ -24,7 +24,9 @@ if (FAKE_OWL_BACKEND STREQUAL "webgpu")
   set(FAKE_OWL_WEBGPU_DEVICE_RUNTIME "${CMAKE_CURRENT_LIST_DIR}/fakeOwlWebGPUDevice.o" CACHE INTERNAL "")
   set(FAKE_OWL_INCLUDE_DIRS "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@"
       "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl"
-      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl/fakeOwl" CACHE INTERNAL "")
+      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl/fakeOwl"
+      # (headers Emscripten lacks, for OWL's headers)
+      "${PACKAGE_PREFIX_DIR}/@CMAKE_INSTALL_INCLUDEDIR@/owl/fakeOwl/compat/emscripten" CACHE INTERNAL "")
   # Link options of the executable that runs programs: the backend's
   # WebGPU calls, which wait for the GPU (JSPI). An executable that loads
   # fakeOwl in a side module (MAIN_MODULE) links them itself.
