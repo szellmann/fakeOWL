@@ -161,7 +161,7 @@ elseif (FAKE_OWL_BACKEND STREQUAL "webgpu")
         OUTPUT ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME} ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.frames.yaml
         COMMAND ${CMAKE_COMMAND} -DRECORD=${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.frames.yaml
                 -P ${PROJECT_SOURCE_DIR}/cmake/fake_owl_compile_frames.cmake --
-                ${CMAKE_CXX_COMPILER} -x c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -DNDEBUG -DVSNRAY_FULL_STACK_TRAVERSAL_=0 -DVSNRAY_CWBVH_VECTOR_NODE_LOADS=1
+                ${CMAKE_CXX_COMPILER} -x c++ -std=c++17 -O2 -fno-exceptions -fno-rtti -DNDEBUG -DVSNRAY_BVH_FULL_STACK_TRAVERSAL=0 -DVSNRAY_CWBVH_VECTOR_NODE_LOADS=1
                 -mllvm -inline-threshold=${FAKE_OWL_WEBGPU_INLINE_THRESHOLD}
                 -I${PROJECT_SOURCE_DIR}/submodules/visionaray/include -I${CMAKE_CURRENT_SOURCE_DIR}
                 -MD -MF ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.d -MT ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}
