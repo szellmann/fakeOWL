@@ -225,7 +225,12 @@ namespace
             if (tv->terminated)
                 return hr;
 
+#if FAKE_OWL_WEBGPU_CWBVH
             const TrianglePrim tri = heapLoad(triangle);
+#else
+            // (the binary BVHs' traversal passes a copy)
+            const TrianglePrim& tri = triangle;
+#endif
             hr = intersect(r, tri);
             if (!hr.hit || !(hr.t <= tv->t))
             {
@@ -345,7 +350,11 @@ namespace
                 S()->objectOrigin = ir.ori; // (for any-hit programs)
                 S()->objectDir = ir.dir;
             }
+#if FAKE_OWL_WEBGPU_CWBVH
             intersect_ray1_cwbvh<detail::ClosestHit>(ir, g->triangles, isect);
+#else
+            intersect<detail::ClosestHit>(ir, g->triangles, isect);
+#endif
         }
         else if (g->kind == GkUser)
         {

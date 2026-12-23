@@ -18,6 +18,12 @@
 #include <visionaray/math/triangle.h>
 #include <visionaray/bvh.h>
 
+// Triangles' BVHs: Visionaray's compressed wide BVHs (1), or binary ones
+// (0), traversed with the short stack
+#ifndef FAKE_OWL_WEBGPU_CWBVH
+#define FAKE_OWL_WEBGPU_CWBVH 1
+#endif
+
 namespace fake
 {
     namespace webgpu
@@ -29,7 +35,11 @@ namespace fake
         // index in its group (its SBT GAS index), prim_id the primitive's
         // index in its geometry.
         typedef visionaray::basic_triangle<3, float> TrianglePrim;
+#if FAKE_OWL_WEBGPU_CWBVH
         typedef visionaray::cwbvh_node TriangleNode;
+#else
+        typedef visionaray::bvh_node TriangleNode;
+#endif
 
         struct UserPrim : visionaray::primitive<unsigned>
         {

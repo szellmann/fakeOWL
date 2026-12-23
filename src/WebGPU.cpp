@@ -23,7 +23,9 @@
 
 #include <visionaray/aligned_vector.h>
 #include <visionaray/bvh.h>
+#if FAKE_OWL_WEBGPU_CWBVH
 #include <visionaray/detail/thread_pool.h>
+#endif
 
 #include "Accel.h"
 #include "AnyHit.h"
@@ -558,7 +560,9 @@ namespace fake
             {
                 group = Group();
                 trianglesBvh = {};
+#if FAKE_OWL_WEBGPU_CWBVH
                 trianglesCwbvh = {};
+#endif
                 userBvh = {};
                 instances.clear();
                 instanceBounds.clear();
@@ -611,8 +615,13 @@ namespace fake
                         group.bounds = instancesBvh.node(0).get_bounds();
                 }
                 // (what traces read, see Mirror)
+#if FAKE_OWL_WEBGPU_CWBVH
                 changedData(trianglesCwbvh.nodes());
                 changedData(trianglesCwbvh.primitives());
+#else
+                changedData(trianglesBvh.nodes());
+                changedData(trianglesBvh.primitives());
+#endif
                 changedData(userBvh.nodes());
                 changedData(userBvh.primitives());
                 changedData(instancesBvh.nodes());
@@ -669,7 +678,9 @@ namespace fake
             std::vector<mat4x3> transforms;
 
             bvh<TrianglePrim> trianglesBvh;
+#if FAKE_OWL_WEBGPU_CWBVH
             cwbvh<TrianglePrim> trianglesCwbvh;
+#endif
             bvh<UserPrim> userBvh;
             // Where traces start (see Group): the flattened instances
             aligned_vector<Instance> instances;
@@ -711,6 +722,7 @@ namespace fake
                     return;
                 // (leaves of at most 3 triangles, as compressed wide nodes
                 // need)
+#if FAKE_OWL_WEBGPU_CWBVH
                 trianglesBvh = buildBvh(prims, 3);
                 group.bounds = trianglesBvh.node(0).get_bounds();
                 trianglesCwbvh = {};
@@ -718,6 +730,11 @@ namespace fake
                 cwbvh_collapser().collapse(trianglesBvh, trianglesCwbvh, pool);
                 trianglesBvh = {};
                 group.triangles = trianglesCwbvh.ref();
+#else
+                trianglesBvh = buildBvh(prims, 4);
+                group.bounds = trianglesBvh.node(0).get_bounds();
+                group.triangles = trianglesBvh.ref();
+#endif
                 group.kind = GkTriangles;
                 group.numGeoms = uint32_t(geoms.size());
             }
