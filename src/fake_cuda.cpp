@@ -6,6 +6,7 @@
 
 #include <fake/cuda.h>
 
+#include "Memory.h"
 #include "Texture.h"
 #include "TextureBackend.h"
 
@@ -238,6 +239,7 @@ cudaError_t cudaMemcpy2DToArray(cudaArray_t dst,
     for (size_t row=hOffset; row!=hOffset+height; ++row) {
         size_t index = row * spitch + wOffset;
         memcpy((char *)dst->data()+index,((const char*)src)+index,width);
+        fakeOwlMemoryChanged((char *)dst->data()+index,width);
     }
 
     return cudaSuccess;
@@ -273,3 +275,45 @@ namespace fake
         return builtins;
     }
 } // fake
+
+
+// Memory the device may use (see Memory.h)
+
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+namespace fake
+{
+    namespace webgpu
+    {
+        void memoryAllocated(const void* p, size_t n, bool hostWritable);
+        void memoryReleased(const void* p);
+        void memoryChanged(const void* p, size_t n);
+    }
+}
+#endif
+
+extern "C" void fakeOwlMemoryAllocated(const void* p, size_t n, int hostWritable)
+{
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+    fake::webgpu::memoryAllocated(p, n, hostWritable != 0);
+#else
+    (void)p; (void)n; (void)hostWritable;
+#endif
+}
+
+extern "C" void fakeOwlMemoryReleased(const void* p)
+{
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+    fake::webgpu::memoryReleased(p);
+#else
+    (void)p;
+#endif
+}
+
+extern "C" void fakeOwlMemoryChanged(const void* p, size_t n)
+{
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+    fake::webgpu::memoryChanged(p, n);
+#else
+    (void)p; (void)n;
+#endif
+}

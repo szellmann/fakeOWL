@@ -34,9 +34,24 @@ struct Uniforms
 @group(0) @binding(1) var<storage, read_write> ddata: array<u32>;
 @group(0) @binding(2) var<uniform> U: Uniforms;
 // Pages (4 KB) of the heap that stores changed: the host only copies those
-// back (WebGPULibrary.js)
+// back (WebGPULibrary.js). It sets a page to 0 to be told that it changed
+// (1), or to 2 to be told also which words changed (3, and their bits in
+// "stored"): it copies back only those of pages where the GPU heap may be
+// older than host memory.
 @group(0) @binding(3) var<storage, read_write> dirty: array<u32>;
+@group(0) @binding(4) var<storage, read_write> stored: array<atomic<u32>>;
 const PageShift: u32 = 12u;
+
+fn markSt(a: u32)
+{
+    let p = a >> PageShift;
+    let d = dirty[p];
+    if (d == 1u) { return; }
+    if (d == 0u) { dirty[p] = 1u; return; }
+    if (d == 2u) { dirty[p] = 3u; }
+    let w = a >> 2u;
+    atomicOr(&stored[w >> 5u], 1u << (w & 31u));
+}
 
 const DataBase: u32 = 0xE0000000u;
 const StackBase: u32 = 0xF0000000u;
@@ -68,7 +83,7 @@ fn ldw(a: u32) -> u32
 
 fn stw(a: u32, v: u32)
 {
-    if (a < DataBase) { heap[a >> 2u] = v; dirty[a >> PageShift] = 1u; return; }
+    if (a < DataBase) { heap[a >> 2u] = v; markSt(a); return; }
     if (a < StackBase) { ddata[(a - DataBase) >> 2u] = v; return; }
     stkSt((a - StackBase) >> 2u, v);
 }
@@ -83,7 +98,7 @@ fn ldwHD(a: u32) -> u32
 
 fn stwHD(a: u32, v: u32)
 {
-    if (a < DataBase) { heap[a >> 2u] = v; dirty[a >> PageShift] = 1u; return; }
+    if (a < DataBase) { heap[a >> 2u] = v; markSt(a); return; }
     ddata[(a - DataBase) >> 2u] = v;
 }
 
@@ -113,7 +128,7 @@ fn dbgSt(a: u32, site: u32) -> bool
     let bad = a < 1024u
         || (a < DataBase && (a >> 2u) >= arrayLength(&heap))
         || (a >= DataBase && a < StackBase && ((a - DataBase) >> 2u) >= arrayLength(&ddata));
-    if (bad && heap[2] == 0u) { heap[1] = a; heap[2] = site; dirty[0] = 1u; }
+    if (bad && heap[2] == 0u) { heap[1] = a; heap[2] = site; markSt(4u); markSt(8u); }
     return !bad;
 }
 
@@ -172,7 +187,7 @@ fn stwS(a: u32, v: u32) { stkSt((a - StackBase) >> 2u, v); }
 fn ldwD(a: u32) -> u32 { return ddata[(a - DataBase) >> 2u]; }
 fn stwD(a: u32, v: u32) { ddata[(a - DataBase) >> 2u] = v; }
 fn ldwH(a: u32) -> u32 { return heap[a >> 2u]; }
-fn stwH(a: u32, v: u32) { heap[a >> 2u] = v; dirty[a >> PageShift] = 1u; }
+fn stwH(a: u32, v: u32) { heap[a >> 2u] = v; markSt(a); }
 fn ld64wS(a: u32) -> vec2u { return vec2u(ldwS(a), ldwS(a + 4u)); }
 fn st64wS(a: u32, v: vec2u) { stwS(a, v.x); stwS(a + 4u, v.y); }
 fn ld64wD(a: u32) -> vec2u { return vec2u(ldwD(a), ldwD(a + 4u)); }
@@ -470,7 +485,7 @@ fn imp_fakeOwlClock() -> vec2u { return vec2u(0u); }
 fn initThread()
 {
     rt_stackPointer = StackBase + StackWords * 4u;
-    if (U.pad1 == 0xffffffffu) { dirty[0] = 0u; } // (never: the entry points use the binding)
+    if (U.pad1 == 0xffffffffu) { dirty[0] = 0u; atomicStore(&stored[0], 0u); } // (never: the entry points use the bindings)
 }
 
 // ---- entry points ----

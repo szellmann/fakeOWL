@@ -8,6 +8,7 @@
 
 #include "Buffer.h"
 #include "DataType.h"
+#include "Memory.h"
 #include "Texture.h"
 
 namespace fake
@@ -28,6 +29,8 @@ namespace fake
         : Buffer(dataType, numElems)
     {
         dataPtr = new uint8_t[numElems * GetDataTypeInfo(dataType).sizeInBytes];
+        // (the host may write it through its pointer)
+        fakeOwlMemoryAllocated(dataPtr, numElems * GetDataTypeInfo(dataType).sizeInBytes, 1);
 
         if (init != nullptr)
         {
@@ -37,6 +40,7 @@ namespace fake
 
     HostBuffer::~HostBuffer()
     {
+        fakeOwlMemoryReleased(dataPtr);
         delete[] (uint8_t*)dataPtr;
     }
 
@@ -48,9 +52,11 @@ namespace fake
         uint8_t* temp = new uint8_t[oldSizeInBytes];
         std::memcpy(temp, dataPtr, oldSizeInBytes);
 
+        fakeOwlMemoryReleased(dataPtr);
         delete[] (uint8_t*)dataPtr;
         dataPtr = new uint8_t[newSizeInBytes];
         std::memcpy(dataPtr, temp, std::min(oldSizeInBytes, newSizeInBytes));
+        fakeOwlMemoryAllocated(dataPtr, newSizeInBytes, 1);
 
         delete[] temp;
 

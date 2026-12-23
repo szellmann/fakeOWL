@@ -18,6 +18,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <map>
+#include <mutex>
 #include <vector>
 
 #include <visionaray/aligned_vector.h>
@@ -50,7 +51,7 @@ extern "C"
     int fakeOwlGpuLoadModule(const char* wgsl);
     int fakeOwlGpuCombineModules(const int* ids, int n, const uint32_t* programs, int numPrograms);
     int fakeOwlGpuLaunch(int module, int entryPoint, uint32_t launch, uint32_t w, uint32_t h, uint32_t heapTop,
-                         uint32_t params, uint32_t paramsSize);
+                         uint32_t params, uint32_t paramsSize, uint32_t mirror);
 }
 
 namespace fake
@@ -60,6 +61,250 @@ namespace fake
         using namespace visionaray;
 
         static_assert(sizeof(TextureRef) == sizeof(fake::Texture::Reference), "TextureRef: see fake::Texture::Reference");
+
+        //--- the mirror of host memory ---------------------------------
+
+        // The GPU heap mirrors host memory, which the device code sees
+        // where it is. A launch uploads only what the host changed since
+        // the last (WebGPULibrary.js uploads all of it when it creates the
+        // GPU heap):
+        // - memory the host writes without telling: OWL buffers, and
+        //   cudaMallocHost() and cudaMallocManaged() memory (regions
+        //   compared with a copy of what was uploaded, by page)
+        // - what the host says it changed: cudaMemcpy() and cudaMemset()
+        //   to cudaMalloc() memory, cudaMemcpy2DToArray(), and the backend's
+        //   own data (BVHs, hit records, the launch's data, SBT data)
+        // What launches store is copied back: the pages they changed, where
+        // they are in a region (and its copy), and elsewhere the words they
+        // stored (the device runtime marks them, see markSt). With
+        // FAKE_OWL_MIRROR=full (or ?fakeOwlMirror=full in the page's URL),
+        // all of host memory is uploaded for each launch;
+        // FAKE_OWL_MIRROR=check checks that the GPU heap equals host
+        // memory in the regions after the upload, and says where it doesn't.
+        class Mirror
+        {
+        public:
+            enum Mode : uint32_t { MmIncremental = 0, MmFull = 1, MmCheck = 2 };
+
+            // What a launch passes to fakeOwlGpuLaunch() (pairs of byte
+            // addresses [begin, end))
+            struct Info
+            {
+                uint32_t mode;
+                uint32_t numUploads;
+                uint32_t uploads;
+                uint32_t numRegions;
+                uint32_t regions;
+                uint32_t numWritten; // set by the launch: what it copied back
+                uint32_t written;
+                uint32_t writtenCapacity;
+            };
+
+            // A launch's lists (its Info points to them)
+            struct Lists
+            {
+                Info info = {};
+                std::vector<std::pair<uint32_t, uint32_t>> uploads, writeBack, written;
+
+                uint32_t address()
+                {
+                    info.numUploads = uint32_t(uploads.size());
+                    info.uploads = addr(uploads.data());
+                    info.numRegions = uint32_t(writeBack.size());
+                    info.regions = addr(writeBack.data());
+                    info.written = addr(written.data());
+                    info.writtenCapacity = uint32_t(written.size());
+                    info.numWritten = 0;
+                    return addr(&info);
+                }
+            };
+
+            static Mirror& get()
+            {
+                static Mirror m;
+                return m;
+            }
+
+            void allocated(const void* p, std::size_t n, bool compared)
+            {
+                if (p == nullptr || n == 0)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex);
+                Region& r = regions[addr(p)];
+                r.end = addr(p) + uint32_t(n);
+                r.compared = compared;
+                r.fresh = true; // (uploaded whole, at the next launch)
+                r.shadow.clear();
+                r.shadow.shrink_to_fit();
+            }
+
+            void released(const void* p)
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                regions.erase(addr(p));
+            }
+
+            void changed(const void* p, std::size_t n)
+            {
+                if (p == nullptr || n == 0)
+                    return;
+                std::lock_guard<std::mutex> lock(mutex);
+                dirty.push_back({ addr(p), addr(p) + uint32_t(n) });
+            }
+
+            // Before a launch: what to upload, and where stores go back
+            // (extra: a range the launch stores into, e.g. its results)
+            void prepare(Lists& l, const void* extra = nullptr, std::size_t extraBytes = 0)
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                auto& uploads = l.uploads;
+                auto& writeBack = l.writeBack;
+                uploads.clear();
+                writeBack.clear();
+                for (auto& [begin, r] : regions)
+                {
+                    writeBack.push_back({ begin, r.end });
+                    if (!r.compared)
+                    {
+                        if (r.fresh)
+                            uploads.push_back({ begin, r.end });
+                        r.fresh = false;
+                        continue;
+                    }
+                    const uint8_t* host = (const uint8_t*)uintptr_t(begin);
+                    std::size_t size = r.end - begin;
+                    if (r.fresh || r.shadow.size() != size)
+                    {
+                        uploads.push_back({ begin, r.end });
+                        r.shadow.assign(host, host + size);
+                        r.fresh = false;
+                        continue;
+                    }
+                    for (std::size_t o = 0; o < size; o += PageBytes)
+                    {
+                        std::size_t len = std::min<std::size_t>(PageBytes, size - o);
+                        if (same(host + o, r.shadow.data() + o, len))
+                            continue;
+                        std::memcpy(r.shadow.data() + o, host + o, len);
+                        uint32_t a = begin + uint32_t(o);
+                        if (!uploads.empty() && uploads.back().second == a)
+                            uploads.back().second = a + uint32_t(len);
+                        else
+                            uploads.push_back({ a, a + uint32_t(len) });
+                    }
+                }
+                uploads.insert(uploads.end(), dirty.begin(), dirty.end());
+                dirty.clear();
+                std::sort(uploads.begin(), uploads.end());
+                std::vector<std::pair<uint32_t, uint32_t>> merged;
+                for (const auto& u : uploads)
+                    if (!merged.empty() && u.first <= merged.back().second + 64)
+                        merged.back().second = std::max(merged.back().second, u.second);
+                    else
+                        merged.push_back(u);
+                uploads.swap(merged);
+                if (extra != nullptr && extraBytes != 0)
+                {
+                    writeBack.push_back({ addr(extra), addr(extra) + uint32_t(extraBytes) });
+                    std::sort(writeBack.begin(), writeBack.end());
+                }
+                l.written.resize(4096);
+                l.info.mode = mode();
+            }
+
+            // After a launch: the copies of the regions it stored into
+            void finish(const Lists& l)
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                uint32_t n = std::min(l.info.numWritten, l.info.writtenCapacity);
+                for (uint32_t i = 0; i < n; ++i)
+                {
+                    uint32_t begin = l.written[i].first, end = l.written[i].second;
+                    auto it = regions.upper_bound(begin);
+                    if (it != regions.begin())
+                        --it;
+                    for (; it != regions.end() && it->first < end; ++it)
+                    {
+                        Region& r = it->second;
+                        if (!r.compared || r.shadow.size() != r.end - it->first)
+                            continue;
+                        uint32_t a = std::max(begin, it->first), b = std::min(end, r.end);
+                        if (a < b)
+                            std::memcpy(r.shadow.data() + (a - it->first), (const void*)uintptr_t(a), b - a);
+                    }
+                }
+            }
+
+        private:
+            enum { PageBytes = 4096 };
+
+            struct Region
+            {
+                uint32_t end = 0;
+                bool compared = false;
+                bool fresh = true;
+                std::vector<uint8_t> shadow; // (compared regions: what was uploaded)
+            };
+
+            static uint32_t addr(const void* p)
+            {
+                return uint32_t(uintptr_t(p));
+            }
+
+            // (memcmp() compares bytes, one at a time)
+            static bool same(const uint8_t* a, const uint8_t* b, std::size_t n)
+            {
+                std::size_t i = 0;
+                for (; i + 32 <= n; i += 32)
+                {
+                    uint64_t x[4], y[4];
+                    std::memcpy(x, a + i, 32);
+                    std::memcpy(y, b + i, 32);
+                    if (((x[0] ^ y[0]) | (x[1] ^ y[1]) | (x[2] ^ y[2]) | (x[3] ^ y[3])) != 0)
+                        return false;
+                }
+                for (; i < n; ++i)
+                    if (a[i] != b[i])
+                        return false;
+                return true;
+            }
+
+            static uint32_t mode()
+            {
+                static const uint32_t m = []() {
+                    const char* e = std::getenv("FAKE_OWL_MIRROR");
+                    std::string v = e != nullptr ? e : "";
+                    return v == "full" ? uint32_t(MmFull) : v == "check" ? uint32_t(MmCheck) : uint32_t(MmIncremental);
+                }();
+                return m;
+            }
+
+            std::mutex mutex;
+            std::map<uint32_t, Region> regions; // by first address
+            std::vector<std::pair<uint32_t, uint32_t>> dirty;
+        };
+
+        void memoryAllocated(const void* p, std::size_t n, bool hostWritable)
+        {
+            Mirror::get().allocated(p, n, hostWritable);
+        }
+
+        void memoryReleased(const void* p)
+        {
+            Mirror::get().released(p);
+        }
+
+        void memoryChanged(const void* p, std::size_t n)
+        {
+            Mirror::get().changed(p, n);
+        }
+
+        template <typename V>
+        static void changedData(const V& v)
+        {
+            if (!v.empty())
+                memoryChanged(v.data(), v.size() * sizeof(v[0]));
+        }
 
         // Bounds of user geometry primitives while their BVH is built (by
         // geom_id, then prim_id), for get_bounds()
@@ -241,8 +486,14 @@ namespace fake
             int id = gpuModule(md);
             if (id == 0)
                 return result;
-            if (!fakeOwlGpuLaunch(id, EpBounds, address(&launch), uint32_t(primCount), 1, heapTop(), 0, 0))
+            memoryChanged(&launch, sizeof(launch));
+            memoryChanged(geom->dataPtr, geom->sizeOfVarStruct);
+            Mirror::Lists mirror;
+            Mirror::get().prepare(mirror, out.data(), out.size() * sizeof(float));
+            if (!fakeOwlGpuLaunch(id, EpBounds, address(&launch), uint32_t(primCount), 1, heapTop(), 0, 0,
+                                  mirror.address()))
                 FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: bounds program launch failed";
+            Mirror::get().finish(mirror);
 
             for (std::size_t i = 0; i < primCount; ++i)
             {
@@ -359,6 +610,15 @@ namespace fake
                     if (group.kind == GkInstances)
                         group.bounds = instancesBvh.node(0).get_bounds();
                 }
+                // (what traces read, see Mirror)
+                changedData(trianglesCwbvh.nodes());
+                changedData(trianglesCwbvh.primitives());
+                changedData(userBvh.nodes());
+                changedData(userBvh.primitives());
+                changedData(instancesBvh.nodes());
+                changedData(instancesBvh.primitives());
+                changedData(instances);
+                memoryChanged(&group, sizeof(group));
             }
 
             void refit() override
@@ -393,6 +653,10 @@ namespace fake
                     }
                 }
                 group.hit = hit.data();
+                changedData(hit);
+                memoryChanged(&group, sizeof(group));
+                for (const Geom* geom : geoms)
+                    memoryChanged(geom->dataPtr, geom->sizeOfVarStruct);
             }
 
             Group group;
@@ -596,9 +860,21 @@ namespace fake
             int gpuModule = combinedModule(modules, programs);
             if (gpuModule == 0)
                 return;
+            memoryChanged(&launch, sizeof(launch));
+            memoryChanged(rayGen->dataPtr, rayGen->sizeOfVarStruct);
+            changedData(miss);
+            for (int i = 0; module->haveMissProg(i); ++i)
+                if (Miss* m = module->getMissProg(i))
+                    memoryChanged(m->dataPtr, m->sizeOfVarStruct);
+            changedData(groups);
+            if (params != nullptr)
+                memoryChanged(params->dataPtr, params->sizeOfVarStruct);
+            Mirror::Lists mirror;
+            Mirror::get().prepare(mirror);
             if (!fakeOwlGpuLaunch(gpuModule, EpLaunch, address(&launch), uint32_t(w), uint32_t(h), heapTop(),
-                                  paramsData, paramsSize))
+                                  paramsData, paramsSize, mirror.address()))
                 FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: launch failed";
+            Mirror::get().finish(mirror);
         }
 
         //--- textures --------------------------------------------------
@@ -684,6 +960,8 @@ namespace fake
                     std::memcpy(storage->texels.data() + row * t.rowPitch, (const uint8_t*)texels + row * srcPitch,
                                 t.rowPitch);
             t.texels = storage->texels.data();
+            changedData(storage->texels);
+            memoryChanged(&t, sizeof(t));
             return storage;
         }
 
@@ -721,6 +999,8 @@ namespace fake
                 for (int i = 0; i < 3; ++i)
                     t->addressMode[i] = uint32_t(desc.addressMode[i]);
                 t->texels = (const uint8_t*)texels.data();
+                memoryChanged(t.get(), sizeof(TextureDesc));
+                changedData(texels); // (cudaMemcpy2DToArray() says when they change)
                 accessors.push_back(std::move(t));
                 return accessors.back().get();
             }

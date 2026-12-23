@@ -20,6 +20,7 @@ set(HEADERS
     InstanceGroup.h
     Intersect.h
     Logging.h
+    Memory.h
     Miss.h
     Module.h
     Params.h

@@ -195,34 +195,48 @@ static cudaError_t cudaDeviceSynchronize(void)
     return cudaSuccess;
 }
 
-// Memory: "device", host-pinned and managed memory are all host memory
+// Memory: "device", host-pinned and managed memory are all host memory.
+// Backends that keep a copy of it for the device (WebGPU) are told what
+// the device may use, and what cudaMemcpy() and cudaMemset() change; the
+// host may write pinned and managed memory without saying.
 
 enum { cudaMemAttachGlobal = 0x01, cudaMemAttachHost = 0x02 };
+
+extern "C"
+{
+    void fakeOwlMemoryAllocated(const void* p, size_t n, int hostWritable);
+    void fakeOwlMemoryReleased(const void* p);
+    void fakeOwlMemoryChanged(const void* p, size_t n);
+}
 
 __host__
 static cudaError_t cudaMalloc(void** devPtr, size_t size)
 {
     *devPtr = malloc(size);
     fake::lastCudaError = (*devPtr || size == 0) ? cudaSuccess : cudaErrorMemoryAllocation;
+    fakeOwlMemoryAllocated(*devPtr, size, 0);
     return fake::lastCudaError;
 }
 
 __host__
 static cudaError_t cudaMallocHost(void** ptr, size_t size)
 {
-    return cudaMalloc(ptr, size);
+    cudaError_t result = cudaMalloc(ptr, size);
+    fakeOwlMemoryAllocated(*ptr, size, 1);
+    return result;
 }
 
 __host__
 static cudaError_t cudaMallocManaged(void** devPtr, size_t size, unsigned flags = cudaMemAttachGlobal)
 {
     (void)flags;
-    return cudaMalloc(devPtr, size);
+    return cudaMallocHost(devPtr, size);
 }
 
 __host__
 static cudaError_t cudaFree(void* devPtr)
 {
+    fakeOwlMemoryReleased(devPtr);
     free(devPtr);
     return cudaSuccess;
 }
@@ -238,6 +252,7 @@ static cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemc
 {
     (void)kind;
     memcpy(dst, src, count);
+    fakeOwlMemoryChanged(dst, count);
     return cudaSuccess;
 }
 
@@ -245,6 +260,7 @@ __host__
 static cudaError_t cudaMemset(void* devPtr, int value, size_t count)
 {
     memset(devPtr, value, count);
+    fakeOwlMemoryChanged(devPtr, count);
     return cudaSuccess;
 }
 

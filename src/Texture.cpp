@@ -3,6 +3,7 @@
 
 #include <cstddef>
 
+#include "Memory.h"
 #include "Texture.h"
 
 namespace fake
@@ -64,6 +65,7 @@ namespace fake
     {
         std::size_t i = numTextures++;
         textures[i] = tex;
+        fakeOwlMemoryChanged(&textures[i], sizeof(textures[i]));
         // Reinterpret pointer as handle
         return (TextureHandle)&textures[i];
     }
