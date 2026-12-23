@@ -170,6 +170,16 @@ namespace fake
             uint32_t pad;
         };
 
+        // Arguments of the kernel launch: kernel threads run in one linear
+        // grid, block after block
+        struct KernelLaunch
+        {
+            uint32_t grid[3];
+            uint32_t block[3];
+            uint32_t firstThread; // of the tile (launches with frames)
+            uint32_t pad;
+        };
+
         // The log starts with the number of bytes used, records follow:
         // a PrintfRecord, the format (zero terminated, padded to 8), then
         // the arguments, each a PrintfArg (strings: followed by their

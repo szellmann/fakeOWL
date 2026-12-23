@@ -63,6 +63,11 @@ namespace
         bool ignored;
         bool terminated;
         bool reported;
+
+        // kernels
+        constant KernelLaunch* kernelLaunch;
+        uint3 threadIdx;
+        uint3 blockIdx;
     };
 
     // Pipelines for launches that trace nested instance groups are made
@@ -83,6 +88,9 @@ namespace
     // FrameArgs) are made with this set
     constant bool fakeOwlFramesValue [[function_constant(2)]];
     constant bool fakeOwlFrames = is_function_constant_defined(fakeOwlFramesValue) && fakeOwlFramesValue;
+
+    // Kernels: which one the pipeline is for (the others' code is dropped)
+    constant uint fakeOwlKernelId [[function_constant(3)]];
 
     // The instances around the innermost one, outermost first
     struct NestedInstances
@@ -126,6 +134,8 @@ extern "C" void fakeOwlCallIntersection(thread void* state, uint id);
 extern "C" void fakeOwlCallMiss(thread void* state, uint id);
 extern "C" void fakeOwlCallBounds(thread void* state, uint id, device const void* geomData,
                                   thread void* bounds, int primID);
+
+extern "C" void fakeOwlCallKernel(thread void* state, uint id, device const void* args);
 
 #define S ((thread State*)state)
 
@@ -194,6 +204,26 @@ extern "C" void fakeOwlSampleTexture(thread void* state, ulong handle, uint dims
     r[2] = v.z;
     r[3] = v.w;
 }
+
+// libm functions without an AIR intrinsic (see fake_owl_air's others)
+extern "C" float ldexpf(float x, int e) { return ldexp(x, e); }
+extern "C" float nextafterf(float x, float y)
+{
+    if (isnan(x) || isnan(y))
+        return x + y;
+    if (x == y)
+        return y;
+    if (x == 0.f)
+        return as_type<float>(y > 0.f ? 1u : 0x80000001u);
+    int bits = as_type<int>(x);
+    return as_type<float>((y > x) == (x > 0.f) ? bits + 1 : bits - 1);
+}
+
+// CUDA's built-in variables
+extern "C" uint fakeOwlThreadIdx(thread void* state, uint dim) { return S->threadIdx[dim]; }
+extern "C" uint fakeOwlBlockIdx(thread void* state, uint dim) { return S->blockIdx[dim]; }
+extern "C" uint fakeOwlBlockDim(thread void* state, uint dim) { return S->kernelLaunch->block[dim]; }
+extern "C" uint fakeOwlGridDim(thread void* state, uint dim) { return S->kernelLaunch->grid[dim]; }
 
 // Metal shaders have no clock
 extern "C" ulong fakeOwlClock(thread void* state) { return 0; }
@@ -729,4 +759,41 @@ kernel void fakeOwlBounds(device const uchar* geomData [[buffer(0)]],
     fakeOwlCallBounds(&state, args.programId, geomData, box, int(primID));
     for (uint i = 0; i < 6; ++i)
         boxes[primID * 6 + i] = box[i];
+}
+
+// Runs a kernel's threads (independently of each other: no
+// __syncthreads(), no shared memory); launch: textures and the heap only
+kernel void fakeOwlKernelLaunch(constant MetalLaunch& launch [[buffer(0)]],
+                                constant FrameArgs& frames [[buffer(1), function_constant(fakeOwlFrames)]],
+                                constant KernelLaunch& kernelLaunch [[buffer(2)]],
+                                device const uchar* args [[buffer(3)]],
+                                uint gid [[thread_position_in_grid]])
+{
+    State state;
+    state.launch = &launch;
+    state.sbtData = nullptr;
+    state.p0 = nullptr;
+    state.p1 = nullptr;
+    state.instance = nullptr;
+    state.nested = nullptr;
+    state.printfCursor = nullptr;
+    state.stack = nullptr;
+    state.stackTop = 0;
+    state.stackSize = 0;
+    state.stackOverflow = nullptr;
+    if (fakeOwlFrames)
+    {
+        state.stack = (device uchar*)frames.stack + ulong(gid) * frames.stackSize;
+        state.stackSize = frames.stackSize;
+        state.stackOverflow = (device atomic_uint*)frames.overflow;
+    }
+    uint thread_ = kernelLaunch.firstThread + gid;
+    uint3 block = uint3(kernelLaunch.block[0], kernelLaunch.block[1], kernelLaunch.block[2]);
+    uint3 grid = uint3(kernelLaunch.grid[0], kernelLaunch.grid[1], kernelLaunch.grid[2]);
+    uint blockSize = block.x * block.y * block.z;
+    uint t = thread_ % blockSize, b = thread_ / blockSize;
+    state.kernelLaunch = &kernelLaunch;
+    state.threadIdx = uint3(t % block.x, t / block.x % block.y, t / (block.x * block.y));
+    state.blockIdx = uint3(b % grid.x, b / grid.x % grid.y, b / (grid.x * grid.y));
+    fakeOwlCallKernel(&state, fakeOwlKernelId, args);
 }

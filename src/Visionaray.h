@@ -17,7 +17,7 @@
 #include <visionaray/traverse.h>
 
 #include <owl/common/math/box.h>
-#include <owl/owl.h>
+#include <owl/owl_host.h>
 
 #include <fake/owl.h>
 
@@ -145,9 +145,6 @@ namespace visionaray
     inline aabb get_bounds(UserGeomPrimitive prim)
     {
         fake::Bounds* boundsProg = prim.userGeom->getBoundsProg();
-        void (*entryPoint)(const void*, owl::box3f&, const int);
-        entryPoint = (void (*)(const void*, owl::box3f&, const int))boundsProg->entryPointSym;
-
         if (boundsProg == nullptr)
         {
             FAKE_LOG(fake::logging::Level::Error) << "No bounds prog assigned!";
@@ -156,9 +153,7 @@ namespace visionaray
 
         fake::VarDecl* vars = (fake::VarDecl*)prim.userGeom; // slicing
         owl::box3f primBounds;
-        entryPoint(vars->dataPtr,
-                   primBounds,
-                   (int)prim.prim_id);
+        boundsProg->call(vars->dataPtr, primBounds, (int)prim.prim_id);
 
         return {{ primBounds.lower.x,  primBounds.lower.y, primBounds.lower.z },
                 { primBounds.upper.x,  primBounds.upper.y, primBounds.upper.z }};
@@ -314,9 +309,10 @@ namespace visionaray
             {
                 constexpr int W = simd::num_elements<F>::value;
 
-                // t of the lanes still to be accepted, FLT_MAX for others
+                // t of the lanes still to be accepted, infinity for others
+                // (not FLT_MAX, which is less than an infinite tmax)
                 simd::aligned_array_t<F> t;
-                store(t, select(hr.hit, hr.t, F(FLT_MAX)));
+                store(t, select(hr.hit, hr.t, F(INFINITY)));
 
                 alignas(64) float keep[W] = {};
                 while (!r.payload->terminated)
@@ -334,7 +330,7 @@ namespace visionaray
                     hri.geom_id = simd::get(hr.geom_id, i);
                     hri.u = simd::get(hr.u, i);
                     hri.v = simd::get(hr.v, i);
-                    t[i] = FLT_MAX;
+                    t[i] = INFINITY;
 
                     vec3 n = normals[normalsOffsets[hri.geom_id] + hri.prim_id];
                     unsigned hitKind = dot(n, -r.dir) >= 0.f ? 0xFE : 0xFF;
@@ -363,7 +359,9 @@ namespace visionaray
         {
             Payload* pl = r.payload;
 
-            if (!(hr.t < pl->tmax))
+            // (primitives behind the ray's origin share leaves with those in
+            // front of it)
+            if (!(hr.t >= r.tmin && hr.t < pl->tmax))
                 return false;
 
             if constexpr (AnyHit)

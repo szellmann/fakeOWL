@@ -112,9 +112,22 @@ addToLibrary({
     return Math.ceil((state + worst + 64) / 64) * 16;
   },
 
-  $fakeOwlGpuPipelines__deps: ['$fakeOwlGpu', '$fakeOwlStackWords', '$fakeOwlGpuOpts', 'fakeOwlGpuSetOptions'],
+  // The code with the heap as an array of atomics, for pipelines whose
+  // threads change words of it together (//@atomic-heap lines, see
+  // fake_owl_wgsl): WGSL has no atomic accesses to other memory
+  $fakeOwlAtomicHeap: function(code) {
+    return code
+        .replace(/\/\/@plain-begin[\s\S]*?\/\/@plain-end/g, '')
+        .replace(/^\/\/\| ?/gm, '')
+        .replace('heap: array<u32>', 'heap: array<atomic<u32>>')
+        .replace(/(?<!&)\bheap\[([^\]]*)\] = ([^;]*);/g, 'atomicStore(&heap[$1], $2);')
+        .replace(/(?<!&)\bheap\[([^\]]*)\]/g, 'atomicLoad(&heap[$1])');
+  },
+
+  $fakeOwlGpuPipelines__deps: ['$fakeOwlGpu', '$fakeOwlStackWords', '$fakeOwlAtomicHeap', '$fakeOwlGpuOpts', 'fakeOwlGpuSetOptions'],
   $fakeOwlGpuPipelines: async function(code, what) {
     const device = fakeOwlGpu.device;
+    if (/^\/\/@atomic-heap/m.test(code)) code = fakeOwlAtomicHeap(code);
     const stackWords = fakeOwlStackWords(code);
     if (stackWords) code = code.replace(/^const StackWords: u32 = \d+u;$/m, 'const StackWords: u32 = ' + stackWords + 'u;');
     if (fakeOwlGpuOpts.tileMs === undefined)
@@ -128,16 +141,17 @@ addToLibrary({
       failed = failed || m.type === 'error';
     }
     if (failed) return null;
-    return { module: module, what: what, size: code.length, compiled: [null, null],
+    return { module: module, what: what, size: code.length, compiled: [],
              stackWords: stackWords || 2048 };
   },
 
-  // The pipeline of an entry point (0 fakeOwlLaunch, 1 fakeOwlBoundsLaunch)
+  // The pipeline of an entry point (0 fakeOwlLaunch, 1 fakeOwlBoundsLaunch,
+  // 2 + k fakeOwlKernel<k>)
   $fakeOwlGpuPipeline__deps: ['$fakeOwlGpu'],
   $fakeOwlGpuPipeline: async function(pipelines, entryPoint) {
     if (pipelines.compiled[entryPoint]) return pipelines.compiled[entryPoint];
     const t0 = performance.now();
-    const name = ['fakeOwlLaunch', 'fakeOwlBoundsLaunch'][entryPoint];
+    const name = ['fakeOwlLaunch', 'fakeOwlBoundsLaunch'][entryPoint] || 'fakeOwlKernel' + (entryPoint - 2);
     try {
       pipelines.compiled[entryPoint] = await fakeOwlGpu.device.createComputePipelineAsync(
           { layout: 'auto', compute: { module: pipelines.module, entryPoint: name } });
@@ -190,11 +204,14 @@ addToLibrary({
       segments.push({ offset: Number(parts[0]), bytes: bytes });
     }
 
-    const pipelines = await fakeOwlGpuPipelines(code, 'module');
-    if (!pipelines) return 0;
+    // (kernels get a shader module each, when first launched: they differ
+    // in the stack they need, and in whether the heap is atomic)
+    const kernels = /^fn fakeOwlKernel0\(/m.test(code);
+    const pipelines = kernels ? null : await fakeOwlGpuPipelines(code, 'module');
+    if (!kernels && !pipelines) return 0;
     const data = { size: ddataSize, segments: segments, paramsOffset: paramsOffset };
     g.modules.push({
-      code: code, data: data, pipelines: pipelines,
+      code: code, data: data, pipelines: pipelines, kernels: kernels ? [] : null,
       ddata: fakeOwlGpuData([{ base: 0, size: ddataSize, segments: segments }]),
       paramsOffsets: paramsOffset >= 0 ? [paramsOffset] : [],
     });
@@ -214,7 +231,8 @@ addToLibrary({
   fakeOwlGpuCombineModules__async: true,
   // (programsPtr, numPrograms: the ids of the programs the launches use,
   // the only ones dispatched: Tint leaves out the others, Metal takes long
-  // to compile big ones)
+  // to compile big ones; those of user geometry's any-hit programs, which
+  // intersection programs call, have the bits 0x55555555 flipped)
   fakeOwlGpuCombineModules: async function(idsPtr, n, programsPtr, numPrograms) {
     const g = fakeOwlGpu;
     const ids = Array.from(HEAP32.subarray(idsPtr >> 2, (idsPtr >> 2) + n));
@@ -287,7 +305,7 @@ addToLibrary({
         params = params === null ? fn.params : params;
         for (const c of fn.cases) {
           const id = c.trim().split(/\s+/)[1].replace(/:$/, '');
-          if (!used.has(id)) continue;
+          if (!used.has(baseName == 'imp_fakeOwlCallUserAnyHit' ? '0x' + ((Number(id.slice(0, -1)) ^ 0x55555555) >>> 0).toString(16) + 'u' : id)) continue;
           if (seen.has(id)) {
             if (seen.get(id) !== k) err('fakeOwl: programs of several modules have the same name (' + c.trim() + '), one is not called');
             continue;
@@ -318,8 +336,87 @@ addToLibrary({
     return g.modules.length;
   },
 
-  // entryPoint: 0 ray generation (w x h), 1 bounds programs (w of them)
-  fakeOwlGpuLaunch__deps: ['$fakeOwlGpu', '$fakeOwlGpuPipeline', '$fakeOwlGpuOpts', 'fakeOwlGpuSetOptions'],
+  // The pipelines of a module of kernels for its kernel k
+  $fakeOwlGpuKernel__deps: ['$fakeOwlGpuPipelines'],
+  $fakeOwlGpuKernel: async function(m, k) {
+    if (m.kernels[k]) return m.kernels[k];
+    const name = 'fakeOwlKernel' + k;
+    const what = (m.code.match(new RegExp('^// (.*)\\n@compute[^\\n]*\\nfn ' + name + '\\(', 'm')) || ['', name])[1]
+        .replace(/^.*KernelEntry<&\(?/, '').replace(/\(.*$/, '');
+    const code = m.code.split('\n').filter((line) =>
+        !(line.startsWith('//@stack root ') || line.startsWith('//@atomic-heap ')) || line.split(' ').includes(name)).join('\n');
+    return m.kernels[k] = await fakeOwlGpuPipelines(code, 'kernel ' + what);
+  },
+
+  // Copies ranges of the GPU heap, [begin, end) (words), to host memory
+  fakeOwlGpuRead__deps: ['$fakeOwlGpu'],
+  fakeOwlGpuRead__async: true,
+  fakeOwlGpuRead: async function(list, n) {
+    const g = fakeOwlGpu;
+    if (!g || !g.heap) return 0;
+    list >>>= 2;
+    const ranges = [];
+    for (let i = 0; i < n; ++i) ranges.push([HEAPU32[list + 2 * i], HEAPU32[list + 2 * i + 1]]);
+    // (in parts: a readback buffer of a limited size)
+    const most = 67108864;
+    for (let i = 0; i < ranges.length;) {
+      const parts = [];
+      let total = 0;
+      while (i < ranges.length && total < most) {
+        const r = ranges[i], bytes = Math.min(r[1] - r[0], most - total);
+        parts.push([r[0], bytes, total]);
+        total += bytes;
+        r[0] += bytes;
+        if (r[0] >= r[1]) ++i;
+      }
+      const bytes = (total + 7) & ~7; // (mapAsync wants multiples of 8)
+      if (!g.readBuffer || g.readBuffer.size < bytes) {
+        if (g.readBuffer) g.readBuffer.destroy();
+        g.readBuffer = g.device.createBuffer({ size: Math.ceil(bytes / 1048576) * 1048576, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      }
+      const enc = g.device.createCommandEncoder();
+      for (const p of parts) enc.copyBufferToBuffer(g.heap, p[0], g.readBuffer, p[2], p[1]);
+      g.device.queue.submit([enc.finish()]);
+      await g.readBuffer.mapAsync(GPUMapMode.READ, 0, bytes);
+      const mapped = new Uint8Array(g.readBuffer.getMappedRange(0, bytes));
+      for (const p of parts) HEAPU8.set(mapped.subarray(p[2], p[2] + p[1]), p[0]);
+      g.readBuffer.unmap();
+      g.bytesRead = (g.bytesRead || 0) + total;
+    }
+    return 1;
+  },
+
+  // Copies the words marked in bits (bits[m - bitsBase]: words 32 * m and
+  // on, for m in [m0, m1)) from result, whose first is heap word base, to
+  // heap; returns how many. A function of its own, as that is slow in a
+  // closure, and frame buffers may be a million of them
+  $fakeOwlCopyMarked: function(heap, result, base, bits, bitsBase, m0, m1) {
+    let n = 0;
+    for (let m = m0; m < m1; ++m) {
+      let x = bits[m - bitsBase] | 0;
+      if (m == 0) x &= ~15; // (the null page's records)
+      if (x == -1) {
+        // (all: with those after it that are)
+        const first = m * 32;
+        while (m + 1 < m1 && bits[m + 1 - bitsBase] == 0xffffffff) ++m;
+        const end = (m + 1) * 32;
+        heap.set(result.subarray(first - base, end - base), first);
+        n += end - first;
+        continue;
+      }
+      while (x) {
+        const i = m * 32 + 31 - Math.clz32(x);
+        x &= ~(1 << (i & 31));
+        heap[i] = result[i - base];
+        ++n;
+      }
+    }
+    return n;
+  },
+
+  // entryPoint: 0 ray generation (w x h), 1 bounds programs (w of them),
+  // 2 + k kernel k (w threads; params: the grid's and blocks' dimensions)
+  fakeOwlGpuLaunch__deps: ['$fakeOwlGpu', '$fakeOwlCopyMarked', '$fakeOwlGpuKernel', '$fakeOwlGpuPipeline', '$fakeOwlGpuOpts', 'fakeOwlGpuSetOptions'],
   fakeOwlGpuLaunch__async: true,
   fakeOwlGpuLaunch: async function(moduleId, entryPoint, launch, w, h, heapTop, params, paramsSize, mirror) {
     const g = fakeOwlGpu;
@@ -327,8 +424,16 @@ addToLibrary({
     const m = g.modules[moduleId - 1];
     if (!m) return 0;
     launch >>>= 0; w >>>= 0; h >>>= 0; heapTop >>>= 0; params >>>= 0; paramsSize >>>= 0; mirror >>>= 0;
-    const pipeline = await fakeOwlGpuPipeline(m.pipelines, entryPoint);
+    const isKernel = entryPoint >= 2;
+    const pipelines = isKernel ? await fakeOwlGpuKernel(m, entryPoint - 2) : m.pipelines;
+    const pipeline = pipelines && await fakeOwlGpuPipeline(pipelines, entryPoint);
     if (!pipeline) return 0;
+    const dims = new Uint32Array(8);
+    if (isKernel) {
+      dims.set(HEAPU32.subarray(params >>> 2, (params >>> 2) + 3), 0);
+      dims.set(HEAPU32.subarray((params >>> 2) + 3, (params >>> 2) + 6), 4);
+      paramsSize = 0;
+    }
 
     // The host's memory is mirrored (see Mirror in WebGPU.cpp, whose Info
     // "mirror" points to: mode, uploads, regions, and what was copied back
@@ -350,9 +455,10 @@ addToLibrary({
     const size = Math.max(16, Math.ceil(heapTop / 4) * 4);
     const pageShift = 12, pageSize = 1 << pageShift;
     if (!g.heap || g.heap.size < size) {
-      if (g.heap) { g.heap.destroy(); if (g.before) { g.before.destroy(); g.readbackBefore.destroy(); } g.readback.destroy(); g.dirty.destroy(); g.dirtyRead.destroy(); g.stored.destroy(); g.storedRead.destroy(); }
+      const old = g.heap;
+      if (old) { if (g.before) { g.before.destroy(); g.readbackBefore.destroy(); } g.dirty.destroy(); g.dirtyRead.destroy(); g.stored.destroy(); g.storedRead.destroy(); }
       const cap = Math.min(Math.floor(device.limits.maxStorageBufferBindingSize / pageSize) * pageSize,
-                           Math.max(Math.ceil(size / pageSize) * pageSize, Math.ceil(size * 1.25 / 1048576) * 1048576));
+                           Math.max(Math.ceil(size / pageSize) * pageSize, Math.ceil(Math.min(size * 1.25, size + 134217728) / 1048576) * 1048576));
       if (cap < size) { err('fakeOwl: host memory exceeds the largest storage buffer'); return 0; }
       g.heap = device.createBuffer({ size: cap, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
       g.before = g.readbackBefore = null;
@@ -363,12 +469,27 @@ addToLibrary({
       // (a bit per word: 128 bytes per page)
       g.stored = device.createBuffer({ size: cap / 32, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
       g.storedRead = device.createBuffer({ size: cap / 32, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-      g.readback = device.createBuffer({ size: cap, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
-      g.mirrored = 0; // (bytes of host memory uploaded at least once)
+      if (old && !full) {
+        // (it may be newer than host memory)
+        const enc = device.createCommandEncoder();
+        enc.copyBufferToBuffer(old, 0, g.heap, 0, g.mirrored);
+        device.queue.submit([enc.finish()]);
+      } else {
+        g.mirrored = 0; // (bytes of host memory uploaded at least once)
+      }
+      if (old) old.destroy();
       const dirtySize = Math.ceil(cap / pageSize / 4) * 16;
       g.dirty = device.createBuffer({ size: dirtySize, usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST | GPUBufferUsage.COPY_SRC });
       g.dirtyRead = device.createBuffer({ size: dirtySize, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
     }
+    // (what is copied back, packed: as big as needed)
+    const readback = (bytes) => {
+      if (!g.readback || g.readback.size < bytes) {
+        if (g.readback) g.readback.destroy();
+        g.readback = device.createBuffer({ size: Math.ceil(bytes / 1048576) * 1048576, usage: GPUBufferUsage.MAP_READ | GPUBufferUsage.COPY_DST });
+      }
+      return g.readback;
+    };
     const numPages = Math.ceil(size / pageSize);
     const dirtyBytes = Math.ceil(numPages / 4) * 16;
     if (paramsSize > 0) {
@@ -409,10 +530,10 @@ addToLibrary({
     const marks = new Uint32Array(dirtyBytes >>> 2);
     if (!full) {
       marks.fill(2);
-      const numRegions = HEAPU32[info + 3], regionList = HEAPU32[info + 4] >>> 2;
+      const numRegions = HEAPU32[info + 3], regionList = HEAPU32[info + 4] >>> 2, lazyList = HEAPU32[info + 8] >>> 2;
       for (let i = 0; i < numRegions; ++i) {
         const b = HEAPU32[regionList + 2 * i], e = HEAPU32[regionList + 2 * i + 1];
-        regions.push([b, e]);
+        regions.push([b, e, HEAPU32[lazyList + i]]);
         for (let p = Math.ceil(b / pageSize), pe = Math.floor(e / pageSize); p < pe; ++p) marks[p] = 0;
       }
     }
@@ -437,7 +558,7 @@ addToLibrary({
       g.mirrored = Math.max(g.mirrored, size);
       if (mirrorMode == 2) {
         const enc = device.createCommandEncoder();
-        enc.copyBufferToBuffer(g.heap, 0, g.readback, 0, size);
+        enc.copyBufferToBuffer(g.heap, 0, readback(size), 0, size);
         device.queue.submit([enc.finish()]);
         await g.readback.mapAsync(GPUMapMode.READ, 0, size);
         const gpu = new Uint32Array(g.readback.getMappedRange(0, size));
@@ -472,12 +593,24 @@ addToLibrary({
     const gcd = (a, b) => b == 0 ? a : gcd(b, a % b);
     let bandStride = Math.max(1, Math.round(bands * 0.618));
     while (gcd(bandStride, bands) != 1) ++bandStride;
-    const rowIndices = bands;
+    // kernels: workgroups of 64 threads, up to 65535 per dispatch, and as
+    // many as run in about the same time as tiles of rays. Few at first: a
+    // thread may do a lot (e.g. each rasterize a cell of a coarse grid into
+    // a fine one). Such a thread takes as long however few run beside it,
+    // but the system only ends its command buffer if they fill the GPU, so
+    // after a slow piece, they stay few in the rest of the launch.
+    const minGroups = 16, slowMs = 50;
+    let slow = false;
+    if (isKernel && uploaded > 16777216 && Math.ceil(w / 64) > minGroups)
+      await device.queue.onSubmittedWorkDone(); // (not to time the upload)
+    const maxGroups = 65535;
+    pipelines.tileGroups = pipelines.tileGroups || minGroups;
+    const rowIndices = isKernel ? Math.ceil(w / 64) : bands;
     for (let originY = 0; originY < rowIndices; ++tile) {
-      const rows = entryPoint == 0 ? Math.min(rowIndices - originY, Math.max(1, Math.floor(tilePixels() / Math.max(w * bandRows, 1)))) : 1;
+      const rows = isKernel ? Math.min(rowIndices - originY, pipelines.tileGroups) : entryPoint == 0 ? Math.min(rowIndices - originY, Math.max(1, Math.floor(tilePixels() / Math.max(w * bandRows, 1)))) : 1;
       if (g.uniforms.length <= tile)
-        g.uniforms.push(device.createBuffer({ size: 32, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
-      device.queue.writeBuffer(g.uniforms[tile], 0, new Uint32Array([launch, w, h, originY, originY + rows, bandStride, 0, 0]));
+        g.uniforms.push(device.createBuffer({ size: 64, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }));
+      device.queue.writeBuffer(g.uniforms[tile], 0, new Uint32Array([launch, w, h, isKernel ? originY * 64 : originY, originY + rows, bandStride, 0, 0, ...dims]));
       const bindGroup = device.createBindGroup({
         layout: pipeline.getBindGroupLayout(0),
         entries: [
@@ -496,7 +629,9 @@ addToLibrary({
       const pass = encoder.beginComputePass();
       pass.setPipeline(pipeline);
       pass.setBindGroup(0, bindGroup);
-      if (entryPoint == 0) {
+      if (isKernel) {
+        pass.dispatchWorkgroups(rows, 1, 1);
+      } else if (entryPoint == 0) {
         pass.dispatchWorkgroups(Math.ceil(w / 8), rows, 1);
       } else {
         const groups = Math.ceil(w / 64);
@@ -504,12 +639,19 @@ addToLibrary({
       }
       pass.end();
       originY += rows;
-      const last = entryPoint != 0 || originY >= rowIndices;
+      const last = entryPoint == 1 || originY >= rowIndices;
       if (last)
         encoder.copyBufferToBuffer(g.dirty, 0, g.dirtyRead, 0, dirtyBytes);
       const ts = performance.now();
       device.queue.submit([encoder.finish()]);
-      if (!last && entryPoint == 0) {
+      if (!last && isKernel) {
+        await device.queue.onSubmittedWorkDone();
+        const ms = performance.now() - ts;
+        tTiles += ms;
+        slow = slow || ms > slowMs;
+        pipelines.tileGroups = Math.max(minGroups, Math.min(maxGroups, Math.ceil(rows * (slow ? 1.25 : 4)), Math.max(rows >> 2, Math.floor(rows * g.tileMs / Math.max(ms, 1)))));
+        if (g.debug && ms > slowMs) out('fakeOwl: ' + pipelines.what + ': groups ' + (originY - rows) + '..' + originY + ' of ' + rowIndices + ': ' + ms.toFixed(1) + ' ms');
+      } else if (!last && entryPoint == 0) {
         // (Tiles run one after another on the GPU, as they write the same
         // buffer, so there is nothing to gain from submitting the next
         // before this is done.) A tile takes at least as long as its
@@ -537,6 +679,7 @@ addToLibrary({
     let copiedBack = 0, outside = 0;
     if (full) {
       const copies = device.createCommandEncoder();
+      readback(size);
       for (const r of runs) {
         const offset = r[0] * pageSize, bytes = Math.min(r[1] * pageSize, size) - offset;
         copies.copyBufferToBuffer(g.heap, offset, g.readback, offset, bytes);
@@ -570,61 +713,55 @@ addToLibrary({
       for (const r of runs) copiedBack += (r[1] - r[0]) * pageSize;
     } else {
       // dirty pages in regions go back; of the others, the words stored
-      const inside = []; // [begin, end), bytes
+      // (of lazy regions, only where: Mirror asks for it when the host
+      // reads them)
+      const inside = [], stale = []; // [begin, end), bytes
       let k = 0;
       for (const r of runs) {
         const b = r[0] * pageSize, e = Math.min(r[1] * pageSize, size);
         while (k < regions.length && regions[k][1] <= b) ++k;
         for (let j = k; j < regions.length && regions[j][0] < e; ++j) {
           const rb = Math.max(regions[j][0], b), re = Math.min(regions[j][1], e);
-          if (rb < re) inside.push([rb, re]);
+          if (rb < re) (regions[j][2] && mirrorMode == 0 ? stale : inside).push([rb, re]);
         }
       }
       const copies = device.createCommandEncoder();
-      let lo = size, hi = 0, bitsLo = g.stored.size, bitsHi = 0;
-      for (const r of inside) {
-        const b = r[0] & ~3, e = Math.min((r[1] + 3) & ~3, size);
-        copies.copyBufferToBuffer(g.heap, b, g.readback, b, e - b);
-        lo = Math.min(lo, b); hi = Math.max(hi, e);
-      }
+      const parts = []; // { b, e: of the heap, at: in the readback buffer }
+      let total = 0, bitsLo = g.stored.size, bitsHi = 0;
+      const part = (b, e) => { parts.push({ b: b, e: e, at: total }); total += e - b; };
+      for (const r of inside) part(r[0] & ~3, Math.min((r[1] + 3) & ~3, size));
+      for (const r of wordRuns) part(r[0] * pageSize, Math.min(r[1] * pageSize, size));
+      total = (total + 7) & ~7; // (mapAsync wants multiples of 8)
+      if (total) readback(total);
+      for (const p of parts) copies.copyBufferToBuffer(g.heap, p.b, g.readback, p.at, p.e - p.b);
       for (const r of wordRuns) {
-        const b = r[0] * pageSize, e = Math.min(r[1] * pageSize, size);
-        copies.copyBufferToBuffer(g.heap, b, g.readback, b, e - b);
-        lo = Math.min(lo, b); hi = Math.max(hi, e);
         const bb = r[0] * 128, be = r[1] * 128;
         copies.copyBufferToBuffer(g.stored, bb, g.storedRead, bb, be - bb);
         copies.clearBuffer(g.stored, bb, be - bb); // (for the next launch)
         bitsLo = Math.min(bitsLo, bb); bitsHi = Math.max(bitsHi, be);
       }
       device.queue.submit([copies.finish()]);
-      if (lo < hi) {
-        lo &= ~7; hi = Math.min((hi + 7) & ~7, g.readback.size); // (mapAsync wants multiples of 8)
-        const maps = [g.readback.mapAsync(GPUMapMode.READ, lo, hi - lo)];
+      if (total) {
+        const maps = [g.readback.mapAsync(GPUMapMode.READ, 0, total)];
         if (bitsLo < bitsHi) maps.push(g.storedRead.mapAsync(GPUMapMode.READ, bitsLo, bitsHi - bitsLo));
         await Promise.all(maps);
-        const mapped = new Uint8Array(g.readback.getMappedRange(lo, hi - lo));
-        for (const r of inside) {
-          HEAPU8.set(mapped.subarray(r[0] - lo, r[1] - lo), r[0]);
+        const mapped = new Uint8Array(g.readback.getMappedRange(0, total));
+        inside.forEach((r, i) => {
+          const at = parts[i].at - parts[i].b;
+          HEAPU8.set(mapped.subarray(r[0] + at, r[1] + at), r[0]);
           copiedBack += r[1] - r[0];
-        }
+        });
         if (bitsLo < bitsHi) {
           const result = new Uint32Array(mapped.buffer, mapped.byteOffset, mapped.byteLength >>> 2);
           const bits = new Uint32Array(g.storedRead.getMappedRange(bitsLo, bitsHi - bitsLo));
           const heap = new Uint32Array(HEAPU8.buffer, 0, size >>> 2);
-          const base = lo >>> 2, bitsBase = bitsLo >>> 2;
-          // (the null page's words are --debug-stores' records, see dbgSt)
-          if (g.debug && bitsLo == 0 && (bits[0] & 6) != 0) out('fakeOwl: out of bounds store to 0x' + result[1 - base].toString(16) + ' at site ' + result[2 - base] + ' (see //@site in the WGSL)');
-          for (const r of wordRuns)
-            for (let m = r[0] * 32, me = Math.min(r[1] * 32, Math.ceil(size / 128)); m < me; ++m) {
-              let x = bits[m - bitsBase];
-              if (m == 0) x &= ~15; // (the null page's records)
-              while (x) {
-                const i = m * 32 + 31 - Math.clz32(x);
-                x &= ~(1 << (i & 31));
-                heap[i] = result[i - base];
-                ++outside;
-              }
-            }
+          const bitsBase = bitsLo >>> 2;
+          wordRuns.forEach((r, w) => {
+            const p = parts[inside.length + w], base = (p.b - p.at) / 4; // (result[i - base] is heap word i)
+            // (the null page's words are --debug-stores' records, see dbgSt)
+            if (g.debug && r[0] == 0 && (bits[0] & 6) != 0) out('fakeOwl: out of bounds store to 0x' + result[1 - base].toString(16) + ' at site ' + result[2 - base] + ' (see //@site in the WGSL)');
+            outside += fakeOwlCopyMarked(heap, result, base, bits, bitsBase, r[0] * 32, Math.min(r[1] * 32, Math.ceil(size / 128)));
+          });
           g.storedRead.unmap();
           if (outside && g.debug && !g.warnedOutside) {
             g.warnedOutside = true;
@@ -638,11 +775,29 @@ addToLibrary({
       const nw = Math.min(inside.length, cap);
       for (let i = 0; i < nw; ++i) { HEAPU32[written + 2 * i] = inside[i][0]; HEAPU32[written + 2 * i + 1] = inside[i][1]; }
       HEAPU32[info + 5] = nw;
+      // (too many: with what is between them, which is the same in both)
+      while (stale.length > cap) {
+        const joined = [];
+        for (let i = 0; i < stale.length; i += 2) {
+          const a = stale[i], b = stale[i + 1];
+          if (!b) { joined.push(a); continue; }
+          if (regions.some((r) => r[2] && r[0] <= a[0] && b[1] <= r[1])) joined.push([a[0], b[1]]);
+          else joined.push(a, b);
+        }
+        if (joined.length == stale.length) break;
+        stale.length = 0;
+        for (const r of joined) stale.push(r);
+      }
+      const staleList = HEAPU32[info + 10] >>> 2;
+      if (stale.length > cap) err('fakeOwl: more device memory regions stored into than can be kept track of');
+      const ns = Math.min(stale.length, cap);
+      for (let i = 0; i < ns; ++i) { HEAPU32[staleList + 2 * i] = stale[i][0]; HEAPU32[staleList + 2 * i + 1] = stale[i][1]; }
+      HEAPU32[info + 9] = ns;
     }
     const tMapped = performance.now();
     g.lastLaunchMs = performance.now() - t0;
-    if (g.debug && entryPoint == 0)
-      out('fakeOwl: launch ' + w + 'x' + h + ': ' + g.lastLaunchMs.toFixed(1) + ' ms: upload ' + (tSnap - t0).toFixed(1)
+    if (g.debug && entryPoint != 1)
+      out('fakeOwl: ' + (isKernel ? pipelines.what + ', ' + w + ' threads' : 'launch ' + w + 'x' + h) + ': ' + g.lastLaunchMs.toFixed(1) + ' ms: upload ' + (tSnap - t0).toFixed(1)
           + ', tiles but the last ' + tTiles.toFixed(1) + ', last tile, copy back and map ' + (tMapped - tLast).toFixed(1)
           + ', diff ' + (performance.now() - tMapped).toFixed(1) + ' (' + tile + ' tiles, ' + runs.length + ' runs of dirty pages; '
           + (uploaded / 1048576).toFixed(2) + ' MB uploaded, ' + (copiedBack / 1048576).toFixed(2) + ' MB copied back'

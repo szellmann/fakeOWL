@@ -25,12 +25,13 @@ namespace fake
 
 
 
-    HostBuffer::HostBuffer(OWLDataType dataType, std::size_t numElems, const void* init)
+    HostBuffer::HostBuffer(OWLDataType dataType, std::size_t numElems, const void* init,
+                           bool hostWritable)
         : Buffer(dataType, numElems)
+        , hostWritable(hostWritable)
     {
         dataPtr = new uint8_t[numElems * GetDataTypeInfo(dataType).sizeInBytes];
-        // (the host may write it through its pointer)
-        fakeOwlMemoryAllocated(dataPtr, numElems * GetDataTypeInfo(dataType).sizeInBytes, 1);
+        fakeOwlMemoryAllocated(dataPtr, numElems * GetDataTypeInfo(dataType).sizeInBytes, hostWritable);
 
         if (init != nullptr)
         {
@@ -49,6 +50,7 @@ namespace fake
         std::size_t oldSizeInBytes = numElems * GetDataTypeInfo(dataType).sizeInBytes;
         std::size_t newSizeInBytes = newNumElems * GetDataTypeInfo(dataType).sizeInBytes;
 
+        fakeOwlMemoryRead(dataPtr, std::min(oldSizeInBytes, newSizeInBytes));
         uint8_t* temp = new uint8_t[oldSizeInBytes];
         std::memcpy(temp, dataPtr, oldSizeInBytes);
 
@@ -56,7 +58,7 @@ namespace fake
         delete[] (uint8_t*)dataPtr;
         dataPtr = new uint8_t[newSizeInBytes];
         std::memcpy(dataPtr, temp, std::min(oldSizeInBytes, newSizeInBytes));
-        fakeOwlMemoryAllocated(dataPtr, newSizeInBytes, 1);
+        fakeOwlMemoryAllocated(dataPtr, newSizeInBytes, hostWritable);
 
         delete[] temp;
 
@@ -84,12 +86,14 @@ namespace fake
                     ? numElems * GetDataTypeInfo(dataType).sizeInBytes : numBytes;
 
             std::memcpy(dataPtr, handles.data(), sizeInBytes);
+            fakeOwlMemoryChanged(dataPtr, sizeInBytes);
         }
         else
         {
             std::size_t sizeInBytes = numBytes == size_t(-1)
                     ? numElems * GetDataTypeInfo(dataType).sizeInBytes : numBytes;
             std::memcpy(dataPtr, (const uint8_t*)hostPtr + offset, sizeInBytes);
+            fakeOwlMemoryChanged(dataPtr, sizeInBytes);
         }
     }
 

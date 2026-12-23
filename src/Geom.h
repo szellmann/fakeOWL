@@ -92,6 +92,8 @@ namespace fake
         std::size_t getIndexCount() const;
         std::size_t getVertexCount() const;
 
+        // (before getIndex() and getVertex(): launches may have written them)
+        void readBuffers() const;
         owl::vec3i getIndex(std::size_t index);
         owl::vec3f getVertex(std::size_t indirectIndex);
 

@@ -29,6 +29,9 @@ namespace fake
                           const float*    trans,
                           OWLMatrixFormat matrixFormat);
 
+        // All transforms at once
+        void setTransforms(const float* trans, OWLMatrixFormat matrixFormat);
+
         void buildAccel();
         void refitAccel();
 

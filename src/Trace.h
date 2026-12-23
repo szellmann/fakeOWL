@@ -7,7 +7,7 @@
 #include <cstdint>
 
 #include <owl/common/math/vec.h>
-#include <owl/owl.h>
+#include <owl/owl_host.h>
 #include <fake/owl.h>
 
 namespace fake
@@ -69,13 +69,19 @@ namespace fake
 
     struct Traversable
     {
-        TraversableHandle handle;
+        TraversableHandle handle = 0;
         const void* accessor = nullptr;
     };
 
     TraversableHandle registerTraversable(Traversable traversable);
 
     Traversable& getTraversable(TraversableHandle handle);
+
+    // (of a valid handle)
+    inline std::size_t getTraversableIndex(TraversableHandle handle)
+    {
+        return std::size_t(handle) - 1;
+    }
 
     void traversablesSetCurrentModule(Module* module);
 

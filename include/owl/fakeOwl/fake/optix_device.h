@@ -28,14 +28,16 @@ namespace fake
 }
 
 
-inline owl::vec2i optixGetLaunchIndex()
+inline fake::LaunchIndex optixGetLaunchIndex()
 {
-    return { fake::threadState().launchIndex[0], fake::threadState().launchIndex[1] };
+    const int* i = fake::threadState().launchIndex;
+    return { unsigned(i[0]), unsigned(i[1]), unsigned(i[2]) };
 }
 
-inline owl::vec2i optixGetLaunchDimensions()
+inline fake::LaunchIndex optixGetLaunchDimensions()
 {
-    return { fake::threadState().launchDims[0], fake::threadState().launchDims[1] };
+    const int* d = fake::threadState().launchDims;
+    return { unsigned(d[0]), unsigned(d[1]), unsigned(d[2]) };
 }
 
 inline unsigned optixGetPrimitiveIndex()
@@ -110,6 +112,15 @@ inline owl::vec3f optixTransformNormalFromObjectToWorldSpace(owl::vec3f normal)
         owl::vec3f col3(o2w[6], o2w[7], o2w[8]);
         owl::linear3f l(col1, col2, col3);
     return owl::xfmNormal(l, normal);
+}
+
+inline owl::vec3f optixTransformNormalFromWorldToObjectSpace(owl::vec3f normal)
+{
+    // the inverse transpose of world to object: the transpose of object to world
+    const float* m = fake::currentProgramState().objectToWorldTransform;
+    return { m[0] * normal.x + m[1] * normal.y + m[2] * normal.z,
+             m[3] * normal.x + m[4] * normal.y + m[5] * normal.z,
+             m[6] * normal.x + m[7] * normal.y + m[8] * normal.z };
 }
 
 namespace fake

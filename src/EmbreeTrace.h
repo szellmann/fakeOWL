@@ -35,7 +35,17 @@ namespace fake
                      m[2] * v.x + m[5] * v.y + m[8] * v.z };
         }
 
-        // Fills in the geom, instance and object space ray of a hit;
+        inline void setTransforms(TraceHit& hit, const float* objectToWorld, const float* worldToObject)
+        {
+            for (int i = 0; i < 12; ++i)
+            {
+                float identity = (i % 4 == 0) ? 1.f : 0.f;
+                hit.objectToWorldTransform[i] = objectToWorld ? objectToWorld[i] : identity;
+                hit.worldToObjectTransform[i] = worldToObject ? worldToObject[i] : identity;
+            }
+        }
+
+        // Fills in the geom, instance, transforms and object space ray of a hit;
         // returns whether the geom is user geometry
         inline bool resolveHit(const GroupAccel::Reference& accel, const TraceRay& ray,
                                unsigned geomID, unsigned embreeInstID, TraceHit& hit)
@@ -48,6 +58,7 @@ namespace fake
                 hit.geom = inst.child->geoms[geomID];
                 hit.instID = inst.instID;
                 hit.instIndex = embreeInstID;
+                setTransforms(hit, inst.objectToWorldTransform, inst.worldToObjectTransform);
                 hit.objectRayOrigin = transformPoint(inst.worldToObjectTransform, ray.origin);
                 hit.objectRayDirection = transformVector(inst.worldToObjectTransform, ray.direction);
                 return inst.child->userGeometry;
@@ -56,6 +67,7 @@ namespace fake
             hit.geom = accel.geoms[geomID];
             hit.instID = ~0U; // not instanced
             hit.instIndex = 0;
+            setTransforms(hit, nullptr, nullptr);
             hit.objectRayOrigin = ray.origin;
             hit.objectRayDirection = ray.direction;
             return accel.userGeometry;
@@ -130,12 +142,6 @@ namespace fake
                 AnyHit* ahProg = hit.geom->getAnyHitProg(ray.rayType);
                 if (ahProg != nullptr)
                 {
-                    // Like closest-hit, any-hit gets identity transforms
-                    for (int i = 0; i < 12; ++i)
-                    {
-                        hit.objectToWorldTransform[i] = (i % 4 == 0) ? 1.f : 0.f;
-                        hit.worldToObjectTransform[i] = (i % 4 == 0) ? 1.f : 0.f;
-                    }
                     hit.t = RTCRayN_tfar(args->ray, args->N, 0); // the candidate's distance
                     hit.primID = RTCHitN_primID(args->hit, args->N, 0);
                     hit.triangleBarycentricU = RTCHitN_u(args->hit, args->N, 0);
@@ -160,14 +166,8 @@ namespace fake
     // Force-inlined into optixTrace(), like the Visionaray backend's
     inline __forceinline__ void traceRay(const Traversable& traversable, const TraceRay& ray, TraceHit& hit)
     {
-        // NOTE: like the Visionaray backend, closest-hit and any-hit get
-        // identity transforms, also for instanced hits; whether that is
-        // right is an open question. The object space ray is correct.
-        for (int i = 0; i < 12; ++i)
-        {
-            hit.objectToWorldTransform[i] = (i % 4 == 0) ? 1.f : 0.f;
-            hit.worldToObjectTransform[i] = (i % 4 == 0) ? 1.f : 0.f;
-        }
+        // For misses; hits get their instance's in resolveHit()
+        embree::setTransforms(hit, nullptr, nullptr);
         hit.objectRayOrigin = ray.origin;
         hit.objectRayDirection = ray.direction;
 

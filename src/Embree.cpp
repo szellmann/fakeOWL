@@ -307,13 +307,10 @@ namespace fake
 
                 if (primCount > 0)
                 {
-                    void (*entryPoint)(const void*, owl::box3f&, const int);
-                    entryPoint = (void (*)(const void*, owl::box3f&, const int))boundsProg->entryPointSym;
-
                     for (std::size_t j = 0; j < primCount; ++j)
                     {
                         owl::box3f primBounds;
-                        entryPoint(userGeom->dataPtr, primBounds, (int)j);
+                        boundsProg->call(userGeom->dataPtr, primBounds, (int)j);
 
                         RTCBounds& b = data.bounds[j];
                         b.lower_x = primBounds.lower.x;

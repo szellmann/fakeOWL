@@ -30,6 +30,7 @@ set(HEADERS
     Resource.h
     Texture.h
     TextureBackend.h
+    TextureSampler.h
     Trace.h
     VarDecl.h
     for_each.h
@@ -48,6 +49,7 @@ set(SOURCES
     InstanceGroup.cpp
     Intersect.cpp
     KernelLaunch.cpp
+    KernelModules.cpp
     Logging.cpp
     Miss.cpp
     Module.cpp
@@ -182,6 +184,9 @@ set(SOURCES ${SOURCES} ${BACKEND_SOURCES})
 set(fakeOwl_LIBRARY owl PARENT_SCOPE)
 add_library(owl ${HEADERS} ${SOURCES})
 set_target_properties(owl PROPERTIES WINDOWS_EXPORT_ALL_SYMBOLS ON)
+# (another name lets one process load fakeOwls with different backends)
+set(FAKE_OWL_LIBRARY_NAME owl CACHE STRING "File name of the library, without prefix and suffix")
+set_target_properties(owl PROPERTIES OUTPUT_NAME ${FAKE_OWL_LIBRARY_NAME})
 target_link_libraries(owl PUBLIC ${CMAKE_DL_LIBS} ${CMAKE_THREAD_LIBS_INIT})
 target_include_directories(owl INTERFACE
   $<BUILD_INTERFACE:${PROJECT_SOURCE_DIR}/include>
@@ -298,8 +303,11 @@ install(FILES
     ${PROJECT_SOURCE_DIR}/cmake/optix_launch_params_shim.cpp
     ${PROJECT_SOURCE_DIR}/cmake/nvidia_owl_compat.cmake
     ${PROJECT_SOURCE_DIR}/cmake/fake_owl_rewrite_launches.cmake
+    ${PROJECT_SOURCE_DIR}/cmake/fake_owl_embed_kernels.cmake
+    ${PROJECT_SOURCE_DIR}/cmake/anari_library_name.cmake
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/owl
 )
+install(DIRECTORY ${PROJECT_SOURCE_DIR}/cmake/nvidia_compat DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/owl)
 
 if (FAKE_OWL_BACKEND STREQUAL "webgpu")
     # what fake_owl_compile_and_embed() needs (the translator, built for

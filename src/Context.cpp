@@ -236,14 +236,14 @@ namespace fake
 
         DataTypeInfo info = GetDataTypeInfo(dataType);
 
-        if (bufType == Buffer::BtHostBuffer)
+        if (bufType == Buffer::BtHostBuffer || bufType == Buffer::BtDeviceBuffer)
         {
             FAKE_LOG_DBG << "Creating host buffer (data type "
                          << dataType << "), count: "
                          << count << ", size in bytes: "
                          << count * info.sizeInBytes;
 
-            buffer = new HostBuffer(dataType, count, init);
+            buffer = new HostBuffer(dataType, count, init, bufType == Buffer::BtHostBuffer);
         }
 
         if (buffer != nullptr)

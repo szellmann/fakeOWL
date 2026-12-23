@@ -51,14 +51,14 @@ extern "C"
                       unsigned missIndex, unsigned* p0, unsigned* p1);
 }
 
-inline owl::vec2i optixGetLaunchIndex()
+inline fake::LaunchIndex optixGetLaunchIndex()
 {
-    return { int(fakeOwlLaunchIndex(0)), int(fakeOwlLaunchIndex(1)) };
+    return { fakeOwlLaunchIndex(0), fakeOwlLaunchIndex(1), fakeOwlLaunchIndex(2) };
 }
 
-inline owl::vec2i optixGetLaunchDimensions()
+inline fake::LaunchIndex optixGetLaunchDimensions()
 {
-    return { int(fakeOwlLaunchDims(0)), int(fakeOwlLaunchDims(1)) };
+    return { fakeOwlLaunchDims(0), fakeOwlLaunchDims(1), fakeOwlLaunchDims(2) };
 }
 
 inline unsigned optixGetPrimitiveIndex() { return fakeOwlPrimitiveIndex(); }
@@ -241,7 +241,8 @@ inline void optixTrace(OptixTraversableHandle handle, float3 rayOrigin, float3 r
                        unsigned int SBToffset, unsigned int SBTstride, unsigned int missSBTIndex,
                        unsigned int& p0, unsigned int& p1)
 {
-    fakeOwlTrace(handle.index, rayOrigin.x, rayOrigin.y, rayOrigin.z,
+    // (the backends take the index; that of no traversable is out of range)
+    fakeOwlTrace(uint64_t(handle) - 1, rayOrigin.x, rayOrigin.y, rayOrigin.z,
                  rayDirection.x, rayDirection.y, rayDirection.z, tmin, tmax, rayTime,
                  visibilityMask, rayFlags, SBToffset, SBTstride, missSBTIndex, &p0, &p1);
 }

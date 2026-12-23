@@ -8,15 +8,26 @@
 #     -> fake::launchKernel(fake::LaunchConfig(config),
 #                           [&](auto&... a) { kernel(a...); }, args)
 #
-# Usage: cmake -DINPUT=<file.cu> -DOUTPUT=<file> -P fake_owl_rewrite_launches.cmake
+# or, with -DDEVICE_KERNELS=ON, into C++ that runs the kernel's device code:
 #
+#     -> fake::launchDeviceKernel<&kernel>(fake::LaunchConfig(config), args)
+#
+# Usage: cmake -DINPUT=<file.cu> -DOUTPUT=<file> [-DDEVICE_KERNELS=ON]
+#              [-DKERNEL_MODULE=<symbol>] -P fake_owl_rewrite_launches.cmake
+#
+# - KERNEL_MODULE: the FakeOwlKernelModule generated from the file's device
+#   code, which the host code then registers;
 # - "<<<" and ">>>" may contain whitespace (e.g. "< << >> >"), line breaks
 #   included;
-# - the kernel is a (qualified, templated) name, e.g. ns::kernel<float>;
+# - the kernel is a (qualified, templated) name, e.g. ns::kernel<float>; in
+#   macros also one with pasted tokens, and lines may be continued with "\\";
 # - ">>>" closes the configuration only outside parentheses, brackets and
 #   braces;
 # - line numbers stay the same, and a #line directive makes the compiler
 #   report the original file;
+# - with -DHOST_32BIT=ON (Emscripten's wasm32), static_assert()s that size_t
+#   or pointers have 8 bytes are dropped: CUDA has no 32 bit hosts, with
+#   fakeOwl's WebGPU backend host and device both are;
 # - anything else, e.g. "<<<" in a string, is kept as it is.
 
 cmake_minimum_required(VERSION 3.24)
@@ -25,8 +36,9 @@ if (NOT DEFINED INPUT OR NOT DEFINED OUTPUT)
   message(FATAL_ERROR "usage: cmake -DINPUT=<file> -DOUTPUT=<file> -P ${CMAKE_CURRENT_LIST_FILE}")
 endif()
 
-set(ws "[ \t\r\n]*")
-set(ident "[A-Za-z_][A-Za-z0-9_]*")
+# (whitespace includes "\\", which outside of literals only continues lines)
+set(ws "[ \t\r\n\\]*")
+set(ident "[A-Za-z_][A-Za-z0-9_]*(##[A-Za-z0-9_]+)*")
 set(kernelRegex "((::${ws})?${ident}(${ws}::${ws}${ident})*(${ws}<[^<>;(){}]*>)?)(${ws})$")
 
 # The newlines in a string
@@ -56,6 +68,11 @@ function(balanced str result)
 endfunction()
 
 file(READ "${INPUT}" rest)
+if (HOST_32BIT)
+  string(REGEX REPLACE
+    "static_assert${ws}\\(${ws}sizeof${ws}\\(${ws}(std::)?(size_t|void${ws}\\*)${ws}\\)${ws}==${ws}8${ws}(,${ws}\"[^\"\n]*\")?${ws}\\)"
+    "static_assert(true, \"\")" rest "${rest}")
+endif()
 set(out "#line 1 \"${INPUT}\"\n")
 
 while (TRUE)
@@ -75,7 +92,7 @@ while (TRUE)
   # The kernel: the name right before "<<<"
   string(REGEX MATCH "${kernelRegex}" kernelMatch "${prefix}")
   set(kernel "${CMAKE_MATCH_1}")
-  set(wsBefore "${CMAKE_MATCH_5}")
+  set(wsBefore "${CMAKE_MATCH_7}")
   if (NOT kernelMatch STREQUAL "" AND NOT kernel MATCHES "(^|[^A-Za-z0-9_])operator$")
 
     # The configuration: up to the first ">>>" outside of (), [] and {}
@@ -125,6 +142,17 @@ while (TRUE)
   math(EXPR keep "${prefixLength} - ${kernelMatchLength}")
   string(SUBSTRING "${prefix}" 0 ${keep} prefix)
 
+  if (DEVICE_KERNELS)
+    # Whitespace stays where it is (in macros, with its backslashes)
+    string(APPEND out "${prefix}fake::launchDeviceKernel<&${kernel}${wsBefore}>(fake::LaunchConfig(${config})")
+    if (emptyArgs STREQUAL "")
+      string(APPEND out ", ")
+    endif()
+    string(APPEND out "${wsAfter}${wsInside}")
+    set(rest "${args}")
+    continue()
+  endif()
+
   # Keep the line numbers: the newlines of everything dropped go after
   # the rewritten text
   newlines_of("${kernel}${wsBefore}${opener}${closer}${wsAfter}${wsInside}" nl)
@@ -138,4 +166,12 @@ while (TRUE)
 endwhile()
 
 string(APPEND out "${rest}")
+if (KERNEL_MODULE)
+  string(APPEND out "
+#ifndef __CUDA_ARCH__
+extern \"C\" const FakeOwlKernelModule ${KERNEL_MODULE};
+static const int ${KERNEL_MODULE}_registered = fakeOwlRegisterKernels(&${KERNEL_MODULE});
+#endif
+")
+endif()
 file(WRITE "${OUTPUT}" "${out}")

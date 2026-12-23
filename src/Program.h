@@ -33,7 +33,7 @@ namespace fake
         Type type;
 
         // Name of the program
-        const char* name;
+        std::string name;
 
         // Symbol handle of program entry point
         void* entryPointSym = nullptr;

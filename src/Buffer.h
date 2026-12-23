@@ -13,7 +13,7 @@ namespace fake
 {
     struct Buffer : ContextResource
     {
-        enum Type { BtHostBuffer, };
+        enum Type { BtHostBuffer, BtDeviceBuffer, };
 
         Buffer() = default;
         Buffer(OWLDataType dataType, std::size_t numElems);
@@ -34,7 +34,10 @@ namespace fake
     class HostBuffer : public Buffer
     {
     public:
-        HostBuffer(OWLDataType dataType, std::size_t numElems, const void* init);
+        // hostWritable: whether the host may write through the buffer's
+        // pointer (not that of device buffers: it uploads to them, or
+        // uses CUDA's functions)
+        HostBuffer(OWLDataType dataType, std::size_t numElems, const void* init, bool hostWritable = true);
        ~HostBuffer();
 
         void resize(std::size_t newNumElems);
@@ -42,6 +45,8 @@ namespace fake
         size_t getSizeInBytes();
         const void* getPointer();
 
+    private:
+        bool hostWritable;
     };
 
 } // fake

@@ -23,7 +23,7 @@ namespace fake
 
         virtual Accel::SP getAccel() = 0;
 
-        TraversableHandle traversableHandle = { nullptr, nullptr, uint64_t(-1) };
+        TraversableHandle traversableHandle = 0;
 
         std::vector<Group*> parents;
     };

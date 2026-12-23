@@ -9,6 +9,7 @@
 #include <dlfcn.h>
 #endif
 
+#include "Bounds.h"
 #include "Logging.h"
 #ifdef FAKE_OWL_BACKEND_METAL
 #include "Metal.h"
@@ -42,6 +43,11 @@ namespace fake
         entryPointSym = module->handle != nullptr ? (void*)uintptr_t(webgpu::programId(s)) : nullptr;
 #else
         entryPointSym = dlsym(module->handle, s.c_str());
+        if (entryPointSym == nullptr && type == PtBounds)
+        {
+            entryPointSym = dlsym(module->handle, (Bounds::KernelPrefix + name).c_str());
+            ((Bounds*)this)->isKernel = entryPointSym != nullptr;
+        }
 #endif
 
         if (entryPointSym != nullptr)

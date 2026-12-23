@@ -10,7 +10,8 @@
 //   - pointers loaded from memory: device (pointers in buffers, launch
 //     params and SBT data point into buffers, as in OWL)
 //   - integers converted to pointers: thread (OWL packs the pointer to a
-//     ray's per-ray data, on the stack of ray gen, into payload registers)
+//     ray's per-ray data, on the stack of ray gen, into payload registers),
+//     or device with Options::devicePayload
 //   - constant globals: constant
 //   - GEPs, phis, selects, freezes: the space of their pointer operands
 //
@@ -53,7 +54,10 @@ namespace air
             Diagnostics& diag;
             bool changed = false;
 
-            explicit Inference(Diagnostics& d) : diag(d) {}
+            unsigned payloadSpace;
+
+            Inference(Diagnostics& d, const Options& options)
+                : diag(d), payloadSpace(options.devicePayload ? SpaceDevice : SpaceThread) {}
 
             // Versions of kept functions, by function and spaces of their
             // pointer parameters
@@ -120,7 +124,7 @@ namespace air
                 else if (isa<LoadInst>(inst))
                     set(&inst, SpaceDevice, &inst);
                 else if (isa<IntToPtrInst>(inst))
-                    set(&inst, SpaceThread, &inst);
+                    set(&inst, payloadSpace, &inst);
                 else if (auto* gep = dyn_cast<GetElementPtrInst>(&inst))
                     set(&inst, get(gep->getPointerOperand()), &inst);
                 else if (auto* fr = dyn_cast<FreezeInst>(&inst))
@@ -233,7 +237,7 @@ namespace air
 
     SpaceMap inferAddressSpaces(Module& module, const Options& options, Diagnostics& diag)
     {
-        Inference inf(diag);
+        Inference inf(diag, options);
         std::vector<Function*> entries;
         for (const Entry& e : options.entries)
         {

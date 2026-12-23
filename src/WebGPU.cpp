@@ -7,6 +7,7 @@
 // the GPU for a launch, so the data structures here (WebGPUShared.h) are
 // used by the device where they are.
 
+#include <pthread.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -16,6 +17,10 @@
 #include <set>
 #include <string>
 #include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <thread>
 #include <cstdlib>
 #include <map>
 #include <mutex>
@@ -45,6 +50,10 @@
 #include "WebGPU.h"
 #include "WebGPUShared.h"
 
+#ifdef __EMSCRIPTEN_PTHREADS__
+#include <emscripten/threading.h>
+#endif
+
 // WebGPULibrary.js: WebGPU calls; they wait for the GPU (JSPI)
 extern "C"
 {
@@ -52,6 +61,8 @@ extern "C"
     void fakeOwlGpuSetOptions(int debug, int tileMs, int tilePixels);
     int fakeOwlGpuLoadModule(const char* wgsl);
     int fakeOwlGpuCombineModules(const int* ids, int n, const uint32_t* programs, int numPrograms);
+    // copies ranges (pairs of addresses) of the GPU heap to host memory
+    int fakeOwlGpuRead(uint32_t ranges, uint32_t numRanges);
     int fakeOwlGpuLaunch(int module, int entryPoint, uint32_t launch, uint32_t w, uint32_t h, uint32_t heapTop,
                          uint32_t params, uint32_t paramsSize, uint32_t mirror);
 }
@@ -63,6 +74,103 @@ namespace fake
         using namespace visionaray;
 
         static_assert(sizeof(TextureRef) == sizeof(fake::Texture::Reference), "TextureRef: see fake::Texture::Reference");
+
+        //--- the thread that talks to the GPU --------------------------
+
+        // Each browser thread has a WebGPU device of its own, and only
+        // threads whose function JavaScript called with JSPI can wait for
+        // the GPU (main(), and pthreads; not the callbacks of a page's main
+        // loop). When programs first use the GPU from another thread than the
+        // page's, all of it is done by one thread, for which the others
+        // wait (the page's, too: it does nothing else meanwhile). Else, as
+        // in builds without threads, the callers do it: the page stays
+        // responsive while main() waits. FAKE_OWL_GPU_THREAD=0|1 sets which.
+#ifdef __EMSCRIPTEN_PTHREADS__
+        class GpuThread
+        {
+        public:
+            static bool used()
+            {
+                static const bool u = []() {
+                    if (const char* e = std::getenv("FAKE_OWL_GPU_THREAD"))
+                        return std::atoi(e) != 0;
+                    return !emscripten_is_main_browser_thread();
+                }();
+                return u;
+            }
+
+            static GpuThread& get()
+            {
+                static GpuThread* t = new GpuThread; // (the thread never ends)
+                return *t;
+            }
+
+            void run(const std::function<void()>& func)
+            {
+                if (std::this_thread::get_id() == thread.get_id())
+                {
+                    func();
+                    return;
+                }
+                Task task{ &func };
+                std::unique_lock<std::mutex> lock(mutex);
+                tasks.push_back(&task);
+                wake.notify_one();
+                done.wait(lock, [&]() { return task.done; });
+            }
+
+        private:
+            struct Task
+            {
+                const std::function<void()>* func;
+                bool done = false;
+            };
+
+            GpuThread()
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                thread = std::thread([this]() { loop(); });
+            }
+
+            void loop()
+            {
+                for (;;)
+                {
+                    Task* task = nullptr;
+                    {
+                        std::unique_lock<std::mutex> lock(mutex);
+                        wake.wait(lock, [&]() { return !tasks.empty(); });
+                        task = tasks.front();
+                        tasks.pop_front();
+                    }
+                    (*task->func)();
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        task->done = true;
+                    }
+                    done.notify_all();
+                }
+            }
+
+            std::mutex mutex;
+            std::condition_variable wake, done;
+            std::deque<Task*> tasks;
+            std::thread thread;
+        };
+#endif
+
+        template <typename Func>
+        static void onGpuThread(const Func& func)
+        {
+#ifdef __EMSCRIPTEN_PTHREADS__
+            if (GpuThread::used())
+            {
+                GpuThread::get().run(func);
+                return;
+            }
+#endif
+            func();
+        }
 
         //--- the mirror of host memory ---------------------------------
 
@@ -78,7 +186,11 @@ namespace fake
         //   own data (BVHs, hit records, the launch's data, SBT data)
         // What launches store is copied back: the pages they changed, where
         // they are in a region (and its copy), and elsewhere the words they
-        // stored (the device runtime marks them, see markSt). With
+        // stored (the device runtime marks them, see markSt). Memory the
+        // host only reads with CUDA's functions (cudaMalloc(), OWL device
+        // buffers) is not copied back by the launch, but when the host
+        // reads it (see memoryRead(); "stale" is where the host's copy is
+        // older than the GPU's; FAKE_OWL_MIRROR=eager turns this off). With
         // FAKE_OWL_MIRROR=full (or ?fakeOwlMirror=full in the page's URL),
         // all of host memory is uploaded for each launch;
         // FAKE_OWL_MIRROR=check checks that the GPU heap equals host
@@ -87,6 +199,7 @@ namespace fake
         {
         public:
             enum Mode : uint32_t { MmIncremental = 0, MmFull = 1, MmCheck = 2 };
+            typedef std::pair<uint32_t, uint32_t> Range; // [first, second)
 
             // What a launch passes to fakeOwlGpuLaunch() (pairs of byte
             // addresses [begin, end))
@@ -100,13 +213,18 @@ namespace fake
                 uint32_t numWritten; // set by the launch: what it copied back
                 uint32_t written;
                 uint32_t writtenCapacity;
+                uint32_t lazy;       // per region: 1, not to be copied back
+                uint32_t numStale;   // set by the launch: what it stored there
+                uint32_t stale;      // (instead, if there are more than the
+                                     // capacity: bigger ranges)
             };
 
             // A launch's lists (its Info points to them)
             struct Lists
             {
                 Info info = {};
-                std::vector<std::pair<uint32_t, uint32_t>> uploads, writeBack, written;
+                std::vector<Range> uploads, writeBack, written, stale;
+                std::vector<uint32_t> lazy; // (as writeBack)
 
                 uint32_t address()
                 {
@@ -117,6 +235,9 @@ namespace fake
                     info.written = addr(written.data());
                     info.writtenCapacity = uint32_t(written.size());
                     info.numWritten = 0;
+                    info.lazy = addr(lazy.data());
+                    info.stale = addr(stale.data());
+                    info.numStale = 0;
                     return addr(&info);
                 }
             };
@@ -134,6 +255,7 @@ namespace fake
                 std::lock_guard<std::mutex> lock(mutex);
                 Region& r = regions[addr(p)];
                 r.end = addr(p) + uint32_t(n);
+                removeStale(addr(p), r.end);
                 r.compared = compared;
                 r.fresh = true; // (uploaded whole, at the next launch)
                 r.shadow.clear();
@@ -143,15 +265,54 @@ namespace fake
             void released(const void* p)
             {
                 std::lock_guard<std::mutex> lock(mutex);
-                regions.erase(addr(p));
+                auto it = regions.find(addr(p));
+                if (it == regions.end())
+                    return;
+                removeStale(it->first, it->second.end);
+                regions.erase(it);
+            }
+
+            // Before the host reads memory: what launches stored there
+            void read(const void* p, std::size_t n)
+            {
+                if (p == nullptr || n == 0)
+                    return;
+                uint32_t begin = addr(p) & ~3u, end = (addr(p) + uint32_t(n) + 3) & ~3u;
+                std::vector<Range> ranges;
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    ranges = takeStale(begin, end);
+                }
+                fetch(ranges);
             }
 
             void changed(const void* p, std::size_t n)
             {
                 if (p == nullptr || n == 0)
                     return;
+                uint32_t begin = addr(p), end = addr(p) + uint32_t(n);
+                // Uploads are of words: the other bytes of the first and the
+                // last have to be the GPU's
+                for (uint32_t w : { begin & ~3u, (end - 1) & ~3u })
+                {
+                    uint32_t b = std::max(begin, w), e = std::min(end, w + 4);
+                    if (e - b == 4)
+                        continue;
+                    std::vector<Range> word;
+                    {
+                        std::lock_guard<std::mutex> lock(mutex);
+                        word = takeStale(w, w + 4);
+                    }
+                    if (word.empty())
+                        continue;
+                    uint8_t bytes[4];
+                    std::memcpy(bytes, (const void*)uintptr_t(b), e - b);
+                    fetch(word);
+                    std::memcpy((void*)uintptr_t(b), bytes, e - b);
+                }
                 std::lock_guard<std::mutex> lock(mutex);
-                dirty.push_back({ addr(p), addr(p) + uint32_t(n) });
+                removeStale(begin & ~3u, (end + 3) & ~3u);
+                dirty.push_back({ begin, end });
             }
 
             // Before a launch: what to upload, and where stores go back
@@ -163,9 +324,28 @@ namespace fake
                 auto& writeBack = l.writeBack;
                 uploads.clear();
                 writeBack.clear();
+                l.lazy.clear();
+                // (each thread has a WebGPU device, and a GPU heap, of its own)
+                if (pthread_t self = pthread_self(); !owned || !pthread_equal(owner, self))
+                {
+                    if (owned)
+                        for (auto& entry : regions)
+                            entry.second.fresh = true;
+                    if (!stale.empty())
+                    {
+                        FAKE_LOG(fake::logging::Level::Error)
+                            << "WebGPU backend: launches in several threads: what the last thread's stored is lost "
+                               "(FAKE_OWL_MIRROR=eager copies it back)";
+                        stale.clear();
+                    }
+                    owner = self;
+                    owned = true;
+                }
+                const bool lazy = mode() == MmIncremental && !eager();
                 for (auto& [begin, r] : regions)
                 {
                     writeBack.push_back({ begin, r.end });
+                    l.lazy.push_back(lazy && !r.compared ? 1 : 0);
                     if (!r.compared)
                     {
                         if (r.fresh)
@@ -200,17 +380,21 @@ namespace fake
                 std::sort(uploads.begin(), uploads.end());
                 std::vector<std::pair<uint32_t, uint32_t>> merged;
                 for (const auto& u : uploads)
-                    if (!merged.empty() && u.first <= merged.back().second + 64)
+                    if (!merged.empty() && u.first <= merged.back().second + 64
+                        && (u.first <= merged.back().second || !isStale(merged.back().second & ~3u, (u.first + 3) & ~3u)))
                         merged.back().second = std::max(merged.back().second, u.second);
                     else
                         merged.push_back(u);
                 uploads.swap(merged);
                 if (extra != nullptr && extraBytes != 0)
                 {
-                    writeBack.push_back({ addr(extra), addr(extra) + uint32_t(extraBytes) });
-                    std::sort(writeBack.begin(), writeBack.end());
+                    Range r{ addr(extra), addr(extra) + uint32_t(extraBytes) };
+                    auto at = std::lower_bound(writeBack.begin(), writeBack.end(), r);
+                    l.lazy.insert(l.lazy.begin() + (at - writeBack.begin()), 0);
+                    writeBack.insert(at, r);
                 }
                 l.written.resize(4096);
+                l.stale.resize(4096);
                 l.info.mode = mode();
             }
 
@@ -218,6 +402,8 @@ namespace fake
             void finish(const Lists& l)
             {
                 std::lock_guard<std::mutex> lock(mutex);
+                for (uint32_t i = 0; i < l.info.numStale; ++i)
+                    addStale(l.stale[i].first, l.stale[i].second);
                 uint32_t n = std::min(l.info.numWritten, l.info.writtenCapacity);
                 for (uint32_t i = 0; i < n; ++i)
                 {
@@ -239,6 +425,80 @@ namespace fake
 
         private:
             enum { PageBytes = 4096 };
+
+            // (stale: disjoint ranges by their first address)
+            void addStale(uint32_t begin, uint32_t end)
+            {
+                auto it = stale.upper_bound(begin);
+                if (it != stale.begin() && std::prev(it)->second >= begin)
+                    --it;
+                while (it != stale.end() && it->first <= end)
+                {
+                    begin = std::min(begin, it->first);
+                    end = std::max(end, it->second);
+                    it = stale.erase(it);
+                }
+                if (begin < end)
+                    stale[begin] = end;
+            }
+
+            bool isStale(uint32_t begin, uint32_t end) const
+            {
+                auto it = stale.lower_bound(end);
+                return begin < end && it != stale.begin() && std::prev(it)->second > begin;
+            }
+
+            // what of a range is stale, which it is no longer after this
+            std::vector<Range> takeStale(uint32_t begin, uint32_t end)
+            {
+                std::vector<Range> taken;
+                if (begin >= end || stale.empty())
+                    return taken;
+                auto it = stale.upper_bound(begin);
+                if (it != stale.begin() && std::prev(it)->second > begin)
+                    --it;
+                while (it != stale.end() && it->first < end)
+                {
+                    Range r = *it;
+                    it = stale.erase(it);
+                    taken.push_back({ std::max(r.first, begin), std::min(r.second, end) });
+                    if (r.first < begin)
+                        stale[r.first] = begin;
+                    if (r.second > end)
+                        stale[end] = r.second;
+                }
+                return taken;
+            }
+
+            void removeStale(uint32_t begin, uint32_t end)
+            {
+                takeStale(begin, end);
+            }
+
+            // copies ranges of the GPU heap to host memory
+            void fetch(const std::vector<Range>& ranges)
+            {
+                if (ranges.empty())
+                    return;
+                bool ok = false;
+                onGpuThread([&]() {
+                    ok = pthread_equal(owner, pthread_self())
+                         && fakeOwlGpuRead(addr(ranges.data()), uint32_t(ranges.size()));
+                });
+                if (!ok)
+                    FAKE_LOG(fake::logging::Level::Error)
+                        << "WebGPU backend: cannot read what a launch stored (other threads than the one that launched "
+                           "cannot, FAKE_OWL_MIRROR=eager copies it back)";
+            }
+
+            static bool eager()
+            {
+                static const bool e = []() {
+                    const char* v = std::getenv("FAKE_OWL_MIRROR");
+                    return v != nullptr && std::string(v) == "eager";
+                }();
+                return e;
+            }
 
             struct Region
             {
@@ -284,6 +544,9 @@ namespace fake
             std::mutex mutex;
             std::map<uint32_t, Region> regions; // by first address
             std::vector<std::pair<uint32_t, uint32_t>> dirty;
+            std::map<uint32_t, uint32_t> stale;
+            pthread_t owner = {}; // the thread that launches
+            bool owned = false;
         };
 
         void memoryAllocated(const void* p, std::size_t n, bool hostWritable)
@@ -294,6 +557,11 @@ namespace fake
         void memoryReleased(const void* p)
         {
             Mirror::get().released(p);
+        }
+
+        void memoryRead(const void* p, std::size_t n)
+        {
+            Mirror::get().read(p, n);
         }
 
         void memoryChanged(const void* p, std::size_t n)
@@ -333,7 +601,11 @@ namespace fake
 
         namespace
         {
-            enum EntryPoint { EpLaunch = 0, EpBounds = 1 };
+            // Marks the any-hit programs of user geometry in the list of the
+            // programs a launch uses (WebGPULibrary.js has it, too)
+            const uint32_t UserAnyHitBits = 0x55555555u;
+
+            enum EntryPoint { EpLaunch = 0, EpBounds = 1, EpKernels = 2 };
 
             uint32_t address(const void* p)
             {
@@ -406,7 +678,7 @@ namespace fake
         std::atomic<uint64_t> moduleSerial{ 0 };
 
         // The id of a module in this thread's WebGPU state (0 on errors)
-        int gpuModule(const ModuleData* md)
+        static int gpuModuleHere(const ModuleData* md)
         {
             thread_local std::map<uint64_t, int> loaded;
             auto it = loaded.find(md->serial);
@@ -426,6 +698,13 @@ namespace fake
             return id;
         }
 
+        int gpuModule(const ModuleData* md)
+        {
+            int id = 0;
+            onGpuThread([&]() { id = gpuModuleHere(md); });
+            return id;
+        }
+
         // Adds the GPU module of a program to modules, once
         void addModule(std::vector<int>& modules, const Program* program)
         {
@@ -439,7 +718,9 @@ namespace fake
 
         void* loadModule(const char* wgsl)
         {
-            if (!fakeOwlGpuInit())
+            bool ok = false;
+            onGpuThread([&]() { ok = fakeOwlGpuInit() != 0; });
+            if (!ok)
             {
                 FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: no WebGPU device";
                 return nullptr;
@@ -491,11 +772,13 @@ namespace fake
             memoryChanged(&launch, sizeof(launch));
             memoryChanged(geom->dataPtr, geom->sizeOfVarStruct);
             Mirror::Lists mirror;
-            Mirror::get().prepare(mirror, out.data(), out.size() * sizeof(float));
-            if (!fakeOwlGpuLaunch(id, EpBounds, address(&launch), uint32_t(primCount), 1, heapTop(), 0, 0,
-                                  mirror.address()))
-                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: bounds program launch failed";
-            Mirror::get().finish(mirror);
+            onGpuThread([&]() {
+                Mirror::get().prepare(mirror, out.data(), out.size() * sizeof(float));
+                if (!fakeOwlGpuLaunch(id, EpBounds, address(&launch), uint32_t(primCount), 1, heapTop(), 0, 0,
+                                      mirror.address()))
+                    FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: bounds program launch failed";
+                Mirror::get().finish(mirror);
+            });
 
             for (std::size_t i = 0; i < primCount; ++i)
             {
@@ -685,7 +968,10 @@ namespace fake
                         group.anyHit |= r.anyHit != 0 ? 1u : 0u;
                         if (kind == GkUser)
                             r.intersection = programId(((const UserGeom*)geom)->getIntersectProg(int(rt)));
-                        programs.insert(programs.end(), { r.closestHit, r.anyHit, r.intersection });
+                        // (any-hit programs of user geometry have a
+                        // dispatch of their own, see WebGPULibrary.js)
+                        uint32_t anyHit = kind == GkUser && r.anyHit != 0 ? r.anyHit ^ UserAnyHitBits : r.anyHit;
+                        programs.insert(programs.end(), { r.closestHit, anyHit, r.intersection });
                         addModule(modules, geom->getClosestHitProg(int(rt)));
                         addModule(modules, geom->getAnyHitProg(int(rt)));
                         if (kind == GkUser)
@@ -742,6 +1028,7 @@ namespace fake
                 for (std::size_t g = 0; g < geoms.size(); ++g)
                 {
                     TrianglesGeom* geom = (TrianglesGeom*)geoms[g];
+                    geom->readBuffers();
                     for (std::size_t i = 0; i < geom->getIndexCount(); ++i)
                     {
                         owl::vec3i index = geom->getIndex(i);
@@ -919,7 +1206,7 @@ namespace fake
         // the GPU modules, the ray generation program's first), made once
         // per set of modules
         // (with dispatch of only the programs the launch uses)
-        static int combinedModule(const std::vector<int>& ids, std::vector<uint32_t> programs)
+        static int combinedModuleHere(const std::vector<int>& ids, std::vector<uint32_t> programs)
         {
             if (ids.size() == 1)
                 return ids[0];
@@ -935,6 +1222,13 @@ namespace fake
             if (id == 0)
                 FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: cannot combine the programs' modules";
             combined[key] = id;
+            return id;
+        }
+
+        static int combinedModule(const std::vector<int>& ids, const std::vector<uint32_t>& programs)
+        {
+            int id = 0;
+            onGpuThread([&]() { id = combinedModuleHere(ids, programs); });
             return id;
         }
 
@@ -998,11 +1292,59 @@ namespace fake
             if (params != nullptr)
                 memoryChanged(params->dataPtr, params->sizeOfVarStruct);
             Mirror::Lists mirror;
-            Mirror::get().prepare(mirror);
-            if (!fakeOwlGpuLaunch(gpuModule, EpLaunch, address(&launch), uint32_t(w), uint32_t(h), heapTop(),
-                                  paramsData, paramsSize, mirror.address()))
-                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: launch failed";
-            Mirror::get().finish(mirror);
+            onGpuThread([&]() {
+                Mirror::get().prepare(mirror);
+                if (!fakeOwlGpuLaunch(gpuModule, EpLaunch, address(&launch), uint32_t(w), uint32_t(h), heapTop(),
+                                      paramsData, paramsSize, mirror.address()))
+                    FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: launch failed";
+                Mirror::get().finish(mirror);
+            });
+        }
+
+        void launchKernel(const char* wgsl, const char* symbol, const unsigned* grid, const unsigned* block,
+                          const void* args, unsigned size)
+        {
+            uint64_t threads = uint64_t(grid[0]) * grid[1] * grid[2] * block[0] * block[1] * block[2];
+            if (threads == 0)
+                return;
+            if (threads > ~0u - 65535 * 64)
+            {
+                FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: too many kernel threads";
+                return;
+            }
+            // Kernel modules live as long as the program (static data)
+            static std::mutex mutex;
+            static std::map<const char*, ModuleData*> modules;
+            ModuleData* md;
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                ModuleData*& entry = modules[wgsl];
+                if (entry == nullptr)
+                {
+                    entry = new ModuleData;
+                    entry->wgsl = wgsl;
+                    entry->serial = ++moduleSerial;
+                }
+                md = entry;
+            }
+            int id = gpuModule(md);
+            if (id == 0)
+                return;
+            int kernel = std::atoi(symbol + std::strlen("fakeOwlKernel"));
+            // (in memory of its own: the device reads it from the heap)
+            std::vector<uint64_t> data(size / 8 + 3);
+            void* argData = (void*)((uintptr_t(data.data()) + 15) & ~uintptr_t(15));
+            std::memcpy(argData, args, size);
+            memoryChanged(argData, size);
+            const uint32_t dims[6] = { grid[0], grid[1], grid[2], block[0], block[1], block[2] };
+            Mirror::Lists mirror;
+            onGpuThread([&]() {
+                Mirror::get().prepare(mirror);
+                if (!fakeOwlGpuLaunch(id, EpKernels + kernel, address(argData), uint32_t(threads), 1, heapTop(),
+                                      address(dims), sizeof(dims), mirror.address()))
+                    FAKE_LOG(fake::logging::Level::Error) << "WebGPU backend: kernel launch failed";
+                Mirror::get().finish(mirror);
+            });
         }
 
         //--- textures --------------------------------------------------
@@ -1047,19 +1389,23 @@ namespace fake
             switch (texelFormat)
             {
             case OWL_TEXEL_FORMAT_RGBA8:
-                t.format = TfRGBA8;
+                t.format = TfUnorm8;
+                t.channels = 4;
                 texelSize = 4;
                 break;
             case OWL_TEXEL_FORMAT_RGBA32F:
-                t.format = TfRGBA32F;
+                t.format = TfFloat;
+                t.channels = 4;
                 texelSize = 16;
                 break;
             case OWL_TEXEL_FORMAT_R8:
-                t.format = TfR8;
+                t.format = TfUnorm8;
+                t.channels = 1;
                 texelSize = 1;
                 break;
             case OWL_TEXEL_FORMAT_R32F:
-                t.format = TfR32F;
+                t.format = TfFloat;
+                t.channels = 1;
                 texelSize = 4;
                 break;
             default:
@@ -1093,52 +1439,6 @@ namespace fake
             return storage;
         }
 
-        // CUDA arrays: float texels; texture objects sample them as they
-        // are when created
-        class ArrayStorage : public fake::ArrayStorage
-        {
-        public:
-            ArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
-                : channels(numFloatChannels)
-                , width(width)
-                , height(std::max<size_t>(height, 1))
-                , texels(numFloatChannels * width * std::max<size_t>(height, 1))
-            {
-            }
-
-            char* data() override
-            {
-                return (char*)texels.data();
-            }
-
-            const void* createAccessor(const cudaTextureDesc& desc) override
-            {
-                auto t = std::make_unique<TextureDesc>();
-                t->format = TfFloat;
-                t->channels = channels;
-                t->dims = height <= 1 ? 1 : 2;
-                t->size[0] = uint32_t(width);
-                t->size[1] = uint32_t(height);
-                t->size[2] = 1;
-                t->rowPitch = uint32_t(width * channels * sizeof(float));
-                t->linear = desc.filterMode == cudaFilterModeLinear;
-                t->normalized = desc.normalizedCoords != 0;
-                t->srgb = 0;
-                for (int i = 0; i < 3; ++i)
-                    t->addressMode[i] = uint32_t(desc.addressMode[i]);
-                t->texels = (const uint8_t*)texels.data();
-                memoryChanged(t.get(), sizeof(TextureDesc));
-                changedData(texels); // (cudaMemcpy2DToArray() says when they change)
-                accessors.push_back(std::move(t));
-                return accessors.back().get();
-            }
-
-        private:
-            unsigned channels;
-            size_t width, height;
-            std::vector<float> texels;
-            std::vector<std::unique_ptr<TextureDesc>> accessors;
-        };
     } // webgpu
 
     Accel::SP createAccel()
@@ -1164,11 +1464,10 @@ namespace fake
                                             colorSpace, linePitchInBytes);
     }
 
-    std::unique_ptr<ArrayStorage> createArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
+    std::unique_ptr<ArrayStorage> createArrayStorage(const cudaChannelFormatDesc& format, size_t width,
+                                                     size_t height, size_t depth)
     {
-        if (numFloatChannels < 1 || numFloatChannels > 4)
-            return nullptr;
-        return std::make_unique<webgpu::ArrayStorage>(numFloatChannels, width, height);
+        return createSampledArrayStorage(format, width, height, depth);
     }
 
     // Device code runs on the GPU only: the host-side sampling functions

@@ -7,13 +7,19 @@
 // compiler (xcrun metal -c <output.ll>).
 //   --optix  converts the module's OptiX programs, each with a first
 //            parameter for the runtime's per-thread state (see Air.h)
+//   --device-payload  pointers in payload registers are device pointers
+//            (see Air.h)
 //   --entry  converts the given function; <space> is the Metal address space
 //            of a pointer parameter: thread, device or constant (default:
 //            device)
+//   --kernels  (with --optix) also writes a C file with the module's CUDA
+//            kernels: a FakeOwlKernelModule (see fake/cuda.h) <symbol>, for
+//            the metallib that is made of the output
 
 #include <cstdio>
 #include <cstring>
 
+#include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -24,7 +30,7 @@
 
 static int usage()
 {
-    llvm::errs() << "usage: fake_owl_air <input.ll|.bc> -o <output.ll> (--optix | --entry <name>[:<space>,...] ...)\n"
+    llvm::errs() << "usage: fake_owl_air <input.ll|.bc> -o <output.ll> (--optix [--device-payload] [--kernels <file.c> <symbol> <metallib>] | --entry <name>[:<space>,...] ...)\n"
                  << "  <space>: thread, device or constant\n";
     return 2;
 }
@@ -39,7 +45,7 @@ static bool parseSpace(llvm::StringRef name, unsigned& space)
 
 int main(int argc, char** argv)
 {
-    std::string input, output;
+    std::string input, output, kernelsFile, kernelsSymbol, metallib;
     air::Options options;
     for (int i = 1; i < argc; ++i)
     {
@@ -47,6 +53,14 @@ int main(int argc, char** argv)
             output = argv[++i];
         else if (!strcmp(argv[i], "--optix"))
             options.passState = true;
+        else if (!strcmp(argv[i], "--device-payload"))
+            options.devicePayload = true;
+        else if (!strcmp(argv[i], "--kernels") && i + 3 < argc)
+        {
+            kernelsFile = argv[++i];
+            kernelsSymbol = argv[++i];
+            metallib = argv[++i];
+        }
         else if (!strcmp(argv[i], "--entry") && i + 1 < argc)
         {
             llvm::StringRef spec(argv[++i]);
@@ -98,9 +112,11 @@ int main(int argc, char** argv)
         options.moduleTag = tag;
 
         options.entries = air::optixPrograms(*module);
-        if (options.entries.empty())
+        if (options.entries.empty() && kernelsFile.empty())
             diag.error("no OptiX programs in the module");
     }
+    // (their frames are known after conversion)
+    std::vector<std::string> kernels = air::kernels(*module);
     if (diag.ok())
         air::prepare(*module, options, diag);
     air::SpaceMap spaces;
@@ -127,5 +143,29 @@ int main(int argc, char** argv)
         return 1;
     }
     out << textStream.str();
+
+    if (!kernelsFile.empty())
+    {
+        llvm::raw_fd_ostream c(kernelsFile, ec, llvm::sys::fs::OF_Text);
+        if (ec)
+        {
+            llvm::errs() << "fake_owl_air: cannot write " << kernelsFile << ": " << ec.message() << "\n";
+            return 1;
+        }
+        c << "#include <stddef.h>\n\n"
+             "typedef struct { const char* demangled; const char* symbol; } FakeOwlKernelName;\n"
+             "typedef struct { const char* code; const FakeOwlKernelName* kernels; int numKernels; } FakeOwlKernelModule;\n\n"
+             "static const FakeOwlKernelName kernels[] = {\n";
+        for (const std::string& k : kernels)
+        {
+            // <frame size>_<entry point>, as the visible functions' names
+            std::string frame = "0";
+            if (llvm::Function* f = module->getFunction(k); f && f->hasFnAttribute("fake-owl-frame"))
+                frame = f->getFnAttribute("fake-owl-frame").getValueAsString().str();
+            c << "    { \"" << llvm::demangle(k) << "\", \"" << frame << "_" << k << "\" },\n";
+        }
+        c << "    { NULL, NULL }\n};\n\nconst FakeOwlKernelModule " << kernelsSymbol << " = { \"" << metallib
+          << "\", kernels, " << kernels.size() << " };\n";
+    }
     return 0;
 }

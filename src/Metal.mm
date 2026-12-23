@@ -10,12 +10,16 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <map>
 #include <string>
 #include <memory>
 #include <mutex>
 #include <set>
+#include <system_error>
+#include <tuple>
 #include <vector>
 
 #include "Accel.h"
@@ -896,52 +900,92 @@ namespace fake
         class ArrayStorage : public fake::ArrayStorage
         {
         public:
-            ArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
-                : channels(numFloatChannels)
-                , width(width)
-                , height(std::max<size_t>(height, 1))
-                , dims(height <= 1 ? 1 : 2)
-                , texels(numFloatChannels * width * std::max<size_t>(height, 1))
+            ArrayStorage(const cudaChannelFormatDesc& format, unsigned channels, size_t w, size_t h, size_t d)
+                : format(format)
+                , channels(channels)
+                , width(w)
+                , height(std::max<size_t>(h, 1))
+                , depth(std::max<size_t>(d, 1))
+                , dims(d != 0 ? 3 : h > 1 ? 2 : 1)
+                , texels(size_t(format.x / 8) * channels * width * height * depth)
             {
+            }
+
+            static bool supported(const cudaChannelFormatDesc& f)
+            {
+                return f.x == 8 || f.x == 16 || f.x == 32;
             }
 
             char* data() override
             {
-                return (char*)texels.data();
+                return texels.data();
             }
 
             const void* createAccessor(const cudaTextureDesc& desc) override
             {
-                // float3 has no Metal format: expanded to float4
-                std::vector<float> rgba;
-                const float* src = texels.data();
+                size_t n = width * height * depth, bytes = format.x / 8;
+                bool isFloat = format.f == cudaChannelFormatKindFloat;
+                bool isSigned = format.f == cudaChannelFormatKindSigned;
+                const char* src = texels.data();
                 unsigned c = channels;
+
+                // Integers read as they are (not normalized): as floats
+                std::vector<float> floats;
+                if (!isFloat && (desc.readMode != cudaReadModeNormalizedFloat || bytes == 4))
+                {
+                    floats.resize(n * c);
+                    for (size_t i = 0; i < n * c; ++i)
+                    {
+                        const char* v = src + i * bytes;
+                        floats[i] = bytes == 1 ? (isSigned ? float(*(const int8_t*)v) : float(*(const uint8_t*)v))
+                                : bytes == 2 ? (isSigned ? float(*(const int16_t*)v) : float(*(const uint16_t*)v))
+                                             : (isSigned ? float(*(const int32_t*)v) : float(*(const uint32_t*)v));
+                    }
+                    src = (const char*)floats.data();
+                    bytes = 4;
+                    isFloat = true;
+                }
+
+                // Metal has no formats of three channels: expanded to four
+                std::vector<char> rgba;
                 if (c == 3)
                 {
-                    rgba.resize(width * height * 4, 1.f);
-                    for (size_t i = 0; i < width * height; ++i)
-                        for (unsigned k = 0; k < 3; ++k)
-                            rgba[i * 4 + k] = texels[i * 3 + k];
+                    rgba.resize(n * 4 * bytes, 0);
+                    for (size_t i = 0; i < n; ++i)
+                        std::memcpy(rgba.data() + i * 4 * bytes, src + i * 3 * bytes, 3 * bytes);
                     src = rgba.data();
                     c = 4;
                 }
-                MTLPixelFormat format = c == 1 ? MTLPixelFormatR32Float
-                        : c == 2 ? MTLPixelFormatRG32Float : MTLPixelFormatRGBA32Float;
+
+                int k = c == 1 ? 0 : c == 2 ? 1 : 2;
+                static const MTLPixelFormat float32[] = { MTLPixelFormatR32Float, MTLPixelFormatRG32Float, MTLPixelFormatRGBA32Float };
+                static const MTLPixelFormat float16[] = { MTLPixelFormatR16Float, MTLPixelFormatRG16Float, MTLPixelFormatRGBA16Float };
+                static const MTLPixelFormat unorm16[] = { MTLPixelFormatR16Unorm, MTLPixelFormatRG16Unorm, MTLPixelFormatRGBA16Unorm };
+                static const MTLPixelFormat snorm16[] = { MTLPixelFormatR16Snorm, MTLPixelFormatRG16Snorm, MTLPixelFormatRGBA16Snorm };
+                static const MTLPixelFormat unorm8[] = { MTLPixelFormatR8Unorm, MTLPixelFormatRG8Unorm, MTLPixelFormatRGBA8Unorm };
+                static const MTLPixelFormat srgb8[] = { MTLPixelFormatR8Unorm_sRGB, MTLPixelFormatRG8Unorm_sRGB, MTLPixelFormatRGBA8Unorm_sRGB };
+                static const MTLPixelFormat snorm8[] = { MTLPixelFormatR8Snorm, MTLPixelFormatRG8Snorm, MTLPixelFormatRGBA8Snorm };
+                MTLPixelFormat pixelFormat = isFloat ? (bytes == 4 ? float32[k] : float16[k])
+                        : bytes == 2 ? (isSigned ? snorm16[k] : unorm16[k])
+                        : isSigned ? snorm8[k] : desc.sRGB ? srgb8[k] : unorm8[k];
 
                 auto acc = std::make_unique<TextureAccessor>();
-                acc->texture = makeTexture(format, 2, uint32_t(width), uint32_t(height), 1, src, width * c * sizeof(float));
+                acc->texture = makeTexture(pixelFormat, dims == 3 ? 3 : 2, uint32_t(width), uint32_t(height),
+                                           uint32_t(depth), src, width * c * bytes);
                 int modes[3] = { desc.addressMode[0], desc.addressMode[1], desc.addressMode[2] };
-                acc->sampler = makeSampler(desc.filterMode == cudaFilterModeLinear, modes, desc.normalizedCoords != 0, true);
+                acc->sampler = makeSampler(desc.filterMode == cudaFilterModeLinear, modes, desc.normalizedCoords != 0,
+                                           isFloat && bytes == 4);
                 acc->dims = dims;
                 accessors.push_back(std::move(acc));
                 return accessors.back().get();
             }
 
         private:
+            cudaChannelFormatDesc format;
             unsigned channels;
-            size_t width, height;
+            size_t width, height, depth;
             uint32_t dims;
-            std::vector<float> texels;
+            std::vector<char> texels;
             std::vector<std::unique_ptr<TextureAccessor>> accessors;
         };
 
@@ -991,23 +1035,27 @@ namespace fake
 
         enum PipelineFlags { PfNested = 1, PfFrames = 2 };
 
-        MTLFunctionConstantValues* functionConstants(int flags, bool crossModule)
+        // kernel: id of the kernel (fakeOwlKernelLaunch pipelines)
+        MTLFunctionConstantValues* functionConstants(int flags, bool crossModule, uint32_t kernel = 0)
         {
             bool nested = flags & PfNested, frames = flags & PfFrames;
             MTLFunctionConstantValues* constants = [MTLFunctionConstantValues new];
             [constants setConstantValue:&nested type:MTLDataTypeBool atIndex:0];
             [constants setConstantValue:&crossModule type:MTLDataTypeBool atIndex:1];
             [constants setConstantValue:&frames type:MTLDataTypeBool atIndex:2];
+            [constants setConstantValue:&kernel type:MTLDataTypeUInt atIndex:3];
             return constants;
         }
 
-        // linked: visible functions of programs (cross-module launches)
+        // linked: visible functions of programs (precompiled: to binaries)
+        // (cross-module launches)
         id<MTLComputePipelineState> makePipeline(id<MTLLibrary> library, NSString* name, int flags,
                                                  const std::string& path,
-                                                 NSArray<id<MTLFunction>>* linked = nil)
+                                                 NSArray<id<MTLFunction>>* linked = nil, uint32_t kernel = 0,
+                                                 bool precompiled = false)
         {
             NSError* error = nil;
-            MTLFunctionConstantValues* constants = functionConstants(flags, linked != nil);
+            MTLFunctionConstantValues* constants = functionConstants(flags, linked != nil, kernel);
             id<MTLFunction> function = [library newFunctionWithName:name constantValues:constants error:&error];
             id<MTLComputePipelineState> pipeline = nil;
             // Recursive programs (tracing from closest-hit) need a call
@@ -1020,7 +1068,10 @@ namespace fake
                 if (linked != nil)
                 {
                     MTLLinkedFunctions* functions = [MTLLinkedFunctions new];
-                    functions.functions = linked;
+                    if (precompiled)
+                        functions.binaryFunctions = linked;
+                    else
+                        functions.functions = linked;
                     desc.linkedFunctions = functions;
                 }
                 error = nil;
@@ -1098,6 +1149,90 @@ namespace fake
             return flag;
         }
 
+        // Whether to compile the programs' visible functions to binaries,
+        // once for all pipelines, which then call them. Otherwise Metal's
+        // compiler inlines them where the pipeline's code calls through the
+        // table: launches are faster (by 8% for a path tracer), but making
+        // the pipeline can take minutes if the programs are large. So only
+        // if the modules with the programs are, together.
+        // (FAKE_OWL_METAL_PRECOMPILE=0|1: never, always)
+        static bool precompile(const std::vector<const Program*>& programs)
+        {
+            static const char* env = getenv("FAKE_OWL_METAL_PRECOMPILE");
+            if (env != nullptr && *env != 0)
+                return *env != '0';
+            const size_t maxInlined = 400 * 1024;
+            std::set<std::string> paths;
+            size_t size = 0;
+            for (const Program* p : programs)
+            {
+                const std::string& path = ((ModuleData*)p->module->handle)->path;
+                std::error_code error;
+                if (paths.insert(path).second)
+                {
+                    auto fileSize = std::filesystem::file_size(path, error);
+                    size += error ? 0 : size_t(fileSize);
+                }
+            }
+            return size > maxInlined;
+        }
+
+        // The programs' visible functions (names[i]: programs[i]'s);
+        // nil: failed
+        static std::vector<id<MTLFunction>> visibleFunctions(const std::vector<const Program*>& programs,
+                                                             const std::vector<std::string>& names, int flags, bool precompiled)
+        {
+            // (by name: it has the hash of the module's code)
+            static std::map<std::tuple<std::string, int, bool>, id<MTLFunction>> cache;
+            static std::mutex mutex;
+            std::lock_guard<std::mutex> lock(mutex);
+
+            std::vector<size_t> missing;
+            std::set<std::string> seen;
+            for (size_t i = 0; i < programs.size(); ++i)
+                if (!cache.count({ names[i], flags, precompiled }) && seen.insert(names[i]).second)
+                    missing.push_back(i);
+
+            // The compiler runs several requests at a time
+            std::vector<id<MTLFunction>> compiled(missing.size());
+            std::vector<NSError*> errors(missing.size());
+            id<MTLFunction> __strong* compiledPtr = compiled.data();
+            NSError* __strong* errorsPtr = errors.data();
+            const size_t* missingPtr = missing.data();
+            const std::vector<const Program*>* programsPtr = &programs;
+            const std::vector<std::string>* namesPtr = &names;
+            dispatch_apply(missing.size(), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t k)
+            {
+                size_t i = missingPtr[k];
+                ModuleData* pmd = (ModuleData*)(*programsPtr)[i]->module->handle;
+                MTLFunctionDescriptor* desc = [MTLFunctionDescriptor functionDescriptor];
+                desc.name = @((*namesPtr)[i].c_str());
+                desc.constantValues = functionConstants(flags, true);
+                if (precompiled)
+                    desc.options = MTLFunctionOptionCompileToBinary;
+                NSError* error = nil;
+                compiledPtr[k] = [pmd->library newFunctionWithDescriptor:desc error:&error];
+                errorsPtr[k] = error;
+            });
+            for (size_t k = 0; k < missing.size(); ++k)
+            {
+                const std::string& name = names[missing[k]];
+                if (compiled[k] != nil)
+                    cache[{ name, flags, precompiled }] = compiled[k];
+                else
+                    FAKE_LOG(fake::logging::Level::Error) << "Could not get " << name
+                            << (errors[k] != nil ? std::string(": ") + errors[k].localizedDescription.UTF8String : "");
+            }
+
+            std::vector<id<MTLFunction>> result;
+            for (const std::string& name : names)
+            {
+                auto it = cache.find({ name, flags, precompiled });
+                result.push_back(it != cache.end() ? it->second : nil);
+            }
+            return result;
+        }
+
         // The pipeline of a launch of md's ray generation program with
         // programs of other modules: programs[i] gets table index i + 1
         // (0: none)
@@ -1132,31 +1267,17 @@ namespace fake
             // Each function once: programs of the same module, loaded
             // twice, share their visible functions' names
             CrossModulePipeline& cmp = md->crossModule[key];
+            const bool precompiled = precompile(programs);
+            std::vector<id<MTLFunction>> functions = visibleFunctions(programs, names, flags, precompiled);
             NSMutableArray<id<MTLFunction>>* linked = [NSMutableArray array];
-            std::vector<id<MTLFunction>> functions;
-            std::map<std::string, id<MTLFunction>> byName;
-            for (size_t i = 0; i < programs.size(); ++i)
+            for (id<MTLFunction> f : functions)
             {
-                id<MTLFunction>& f = byName[names[i]];
                 if (f == nil)
-                {
-                    NSError* error = nil;
-                    ModuleData* pmd = (ModuleData*)programs[i]->module->handle;
-                    f = [pmd->library newFunctionWithName:@(names[i].c_str())
-                                           constantValues:functionConstants(flags, true)
-                                                    error:&error];
-                    if (f == nil)
-                    {
-                        FAKE_LOG(fake::logging::Level::Error) << "Could not get " << names[i] << " from "
-                                << pmd->path << (error != nil ? std::string(": ")
-                                                 + error.localizedDescription.UTF8String : "");
-                        return nullptr;
-                    }
+                    return nullptr;
+                if (![linked containsObject:f])
                     [linked addObject:f];
-                }
-                functions.push_back(f);
             }
-            cmp.pipeline = makePipeline(md->library, @"fakeOwlLaunch", flags, md->path, linked);
+            cmp.pipeline = makePipeline(md->library, @"fakeOwlLaunch", flags, md->path, linked, 0, precompiled);
             if (cmp.pipeline == nil)
                 return nullptr;
             MTLVisibleFunctionTableDescriptor* desc = [MTLVisibleFunctionTableDescriptor new];
@@ -1170,6 +1291,38 @@ namespace fake
         void releaseModule(void* handle)
         {
             delete (ModuleData*)handle;
+        }
+
+        // The texture table, for a launch's MetalLaunch; returns the textures
+        static std::vector<id<MTLTexture>> addTextures(GpuData& data, size_t launchOffset)
+        {
+            size_t numTextures = getNumTextures();
+            const fake::Texture::Reference* textures = getTextureList();
+            size_t texturesOffset = data.add(nullptr, sizeof(Texture) * numTextures);
+            {
+                MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
+                launch.numTextures = uint32_t(numTextures);
+                launch.textureHandleBase = uint64_t(uintptr_t(textures));
+                launch.textureHandleStride = uint32_t(sizeof(fake::Texture::Reference));
+            }
+            data.pointer(launchOffset + offsetof(MetalLaunch, textures), texturesOffset);
+
+            std::vector<id<MTLTexture>> used;
+            for (size_t i = 0; i < numTextures; ++i)
+            {
+                const TextureAccessor* acc = (const TextureAccessor*)textures[i].accessor;
+                if (acc == nullptr || !TextureAccessor::live().count(acc) || acc->texture == nil)
+                    continue;
+                Texture& t = data.at<Texture>(texturesOffset + i * sizeof(Texture));
+                if (acc->dims == 3)
+                    t.texture3D = acc->texture.gpuResourceID._impl;
+                else
+                    t.texture2D = acc->texture.gpuResourceID._impl;
+                t.sampler = acc->sampler.gpuResourceID._impl;
+                t.dims = acc->dims;
+                used.push_back(acc->texture);
+            }
+            return used;
         }
 
         void launch(Module* module, RayGen* rayGen, int w, int h, Params* params)
@@ -1286,7 +1439,7 @@ namespace fake
                         inst.instID = a->kind == TkGeoms ? ~0u : a->instIDs[k];
                         inst.child = ~0u;
                         if (c->kind == TkInstances)
-                            inst.child = uint32_t(c->traversableHandle.index);
+                            inst.child = uint32_t(getTraversableIndex(c->traversableHandle));
                         else
                         {
                             inst.numGeoms = uint32_t(c->geoms.size());
@@ -1307,40 +1460,13 @@ namespace fake
                     data.pointer(t + offsetof(Traversable, instances), instancesOffset);
                 }
 
-                // Textures
-                size_t numTextures = getNumTextures();
-                const fake::Texture::Reference* textures = getTextureList();
-                size_t texturesOffset = data.add(nullptr, sizeof(Texture) * numTextures);
-                {
-                    MetalLaunch& launch = data.at<MetalLaunch>(launchOffset);
-                    launch.numTextures = uint32_t(numTextures);
-                    launch.textureHandleBase = uint64_t(uintptr_t(textures));
-                    launch.textureHandleStride = uint32_t(sizeof(fake::Texture::Reference));
-                }
-                data.pointer(launchOffset + offsetof(MetalLaunch, textures), texturesOffset);
-
+                std::vector<id<MTLTexture>> usedTextures = addTextures(data, launchOffset);
                 addHeap(data, launchOffset);
 
                 id<MTLBuffer> log = printfLog();
                 *(uint32_t*)log.contents = 0;
                 data.at<MetalLaunch>(launchOffset).log = log.gpuAddress;
                 data.at<MetalLaunch>(launchOffset).logCapacity = uint32_t(log.length);
-
-                std::vector<id<MTLTexture>> usedTextures;
-                for (size_t i = 0; i < numTextures; ++i)
-                {
-                    const TextureAccessor* acc = (const TextureAccessor*)textures[i].accessor;
-                    if (acc == nullptr || !TextureAccessor::live().count(acc) || acc->texture == nil)
-                        continue;
-                    Texture& t = data.at<Texture>(texturesOffset + i * sizeof(Texture));
-                    if (acc->dims == 3)
-                        t.texture3D = acc->texture.gpuResourceID._impl;
-                    else
-                        t.texture2D = acc->texture.gpuResourceID._impl;
-                    t.sampler = acc->sampler.gpuResourceID._impl;
-                    t.dims = acc->dims;
-                    usedTextures.push_back(acc->texture);
-                }
 
                 bool crossModule = std::any_of(programAt.begin(), programAt.end(),
                                                [&](const auto& pa) { return pa.second->module != module; });
@@ -1465,6 +1591,152 @@ namespace fake
                 }
             }
         }
+
+        //--- kernels ---------------------------------------------------
+
+        namespace
+        {
+            struct KernelPipeline
+            {
+                // Threads to launch at once. macOS kills launches that keep the
+                // GPU busy with long running threads ("Internal Error"), so
+                // that grows as long as the kernel proves to be fast
+                static constexpr uint64_t MinPart = 8192;
+                uint64_t part = MinPart;
+                id<MTLComputePipelineState> pipeline = nil;
+                uint32_t frame = 0; // the stack each thread needs
+            };
+
+            // The pipeline of a kernel (symbol: <frame size>_<entry point>)
+            // of the metallib at path; made when first launched
+            KernelPipeline& kernelPipeline(const char* path, const char* symbol)
+            {
+                static std::mutex mutex;
+                static std::map<std::string, id<MTLLibrary>> libraries;
+                static std::map<std::pair<std::string, std::string>, KernelPipeline> pipelines;
+                std::lock_guard<std::mutex> lock(mutex);
+
+                auto key = std::make_pair(std::string(path), std::string(symbol));
+                auto it = pipelines.find(key);
+                if (it != pipelines.end())
+                    return it->second;
+                KernelPipeline& result = pipelines[key];
+
+                auto lib = libraries.find(path);
+                if (lib == libraries.end())
+                {
+                    NSError* error = nil;
+                    id<MTLLibrary> library = [device() newLibraryWithURL:[NSURL fileURLWithPath:@(path)] error:&error];
+                    if (library == nil)
+                        FAKE_LOG(fake::logging::Level::Error) << "Could not load metallib " << path << ": "
+                                                              << error.localizedDescription.UTF8String;
+                    lib = libraries.emplace(path, library).first;
+                }
+                if (lib->second == nil)
+                    return result;
+
+                const char* entry = strchr(symbol, '_') + 1;
+                result.frame = uint32_t(std::atoi(symbol));
+                result.pipeline = makePipeline(lib->second, @"fakeOwlKernelLaunch", result.frame ? PfFrames : 0,
+                                               std::string(path) + " (" + entry + ")", nil, metal::programId(std::string(entry)));
+                return result;
+            }
+        } // namespace
+
+        void launchKernel(const char* path, const char* symbol, const unsigned* grid, const unsigned* block,
+                          const void* args, unsigned size)
+        {
+            @autoreleasepool
+            {
+                KernelPipeline& kp = kernelPipeline(path, symbol);
+                if (kp.pipeline == nil)
+                    return;
+
+                GpuData data;
+                data.heap = Heap::get().update();
+                size_t launchOffset = data.add(nullptr, sizeof(MetalLaunch));
+                std::vector<id<MTLTexture>> usedTextures = addTextures(data, launchOffset);
+                addHeap(data, launchOffset);
+                id<MTLBuffer> log = printfLog();
+                *(uint32_t*)log.contents = 0;
+                data.at<MetalLaunch>(launchOffset).log = log.gpuAddress;
+                data.at<MetalLaunch>(launchOffset).logCapacity = uint32_t(log.length);
+                size_t argsOffset = data.add(args, size);
+
+                uint64_t threads = uint64_t(grid[0]) * grid[1] * grid[2] * block[0] * block[1] * block[2];
+                uint64_t tile = std::min<uint64_t>(threads, 1ull << 31);
+                id<MTLBuffer> stack = nil;
+                if (kp.frame != 0)
+                {
+                    tile = std::clamp<uint64_t>(MaxStackBytes / kp.frame, 1, tile);
+                    stack = stackBuffer(tile * kp.frame);
+                    if (stack == nil)
+                        return;
+                    data.at<MetalLaunch>(launchOffset).stackGpuStart = stack.gpuAddress;
+                    data.at<MetalLaunch>(launchOffset).stackGpuSize = stack.length;
+                }
+                if (threads > ~0u)
+                {
+                    FAKE_LOG(fake::logging::Level::Error) << "Metal backend: too many kernel threads";
+                    return;
+                }
+
+                id<MTLBuffer> buffer = data.upload();
+                id<MTLBuffer> overflow = stackOverflowFlag();
+                if (stack != nil)
+                    *(uint32_t*)overflow.contents = 0;
+
+                bool ok = true;
+                for (uint64_t begin = 0, end; ok && begin < threads; begin = end)
+                {
+                    uint64_t part = kp.part;
+                    end = std::min(threads, begin + part);
+
+                    id<MTLCommandBuffer> commands = [queue() commandBuffer];
+                    id<MTLComputeCommandEncoder> encoder = [commands computeCommandEncoder];
+                    [encoder setComputePipelineState:kp.pipeline];
+                    [encoder setBuffer:buffer offset:launchOffset atIndex:0];
+                    [encoder setBuffer:buffer offset:argsOffset atIndex:3];
+                    for (id<MTLTexture> t : usedTextures)
+                        [encoder useResource:t usage:MTLResourceUsageRead];
+                    Heap::get().use(encoder);
+                    [encoder useResource:log usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                    if (stack != nil)
+                    {
+                        [encoder useResource:stack usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                        [encoder useResource:overflow usage:MTLResourceUsageWrite];
+                    }
+                    for (uint64_t first = begin; first < end; first += tile)
+                    {
+                        KernelLaunch kl = { { grid[0], grid[1], grid[2] }, { block[0], block[1], block[2] },
+                                            uint32_t(first), 0 };
+                        [encoder setBytes:&kl length:sizeof(kl) atIndex:2];
+                        if (stack != nil)
+                        {
+                            FrameArgs fa = { stack.gpuAddress, overflow.gpuAddress, { 0, 0 }, kp.frame, 0 };
+                            [encoder setBytes:&fa length:sizeof(fa) atIndex:1];
+                            if (first != begin)
+                                [encoder memoryBarrierWithResources:&stack count:1];
+                        }
+                        [encoder dispatchThreads:MTLSizeMake(NSUInteger(std::min(tile, end - first)), 1, 1)
+                           threadsPerThreadgroup:MTLSizeMake(kp.pipeline.threadExecutionWidth, 1, 1)];
+                    }
+                    [encoder endEncoding];
+                    ok = waitFor(commands, "kernel launch");
+
+                    double ms = (commands.GPUEndTime - commands.GPUStartTime) * 1000.;
+                    if (ms > 100.)
+                        kp.part = std::max(part / 8, KernelPipeline::MinPart);
+                    else if (ms < 10. && end - begin == part)
+                        kp.part = std::min<uint64_t>(part * 8, 1ull << 32);
+                }
+                if (ok)
+                    printLog(log);
+                if (stack != nil && *(uint32_t*)overflow.contents != 0)
+                    FAKE_LOG(fake::logging::Level::Error) << "Metal backend: the frame stack of kernel "
+                            << symbol << " overflowed, its results are wrong";
+            }
+        }
     } // metal
 
     Accel::SP createAccel()
@@ -1492,11 +1764,13 @@ namespace fake
                                            filterMode, addressMode, colorSpace, linePitchInBytes);
     }
 
-    std::unique_ptr<ArrayStorage> createArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
+    std::unique_ptr<ArrayStorage> createArrayStorage(const cudaChannelFormatDesc& format, size_t width,
+                                                     size_t height, size_t depth)
     {
-        if (numFloatChannels < 1 || numFloatChannels > 4)
+        unsigned channels = (format.x != 0) + (format.y != 0) + (format.z != 0) + (format.w != 0);
+        if (channels == 0 || !metal::ArrayStorage::supported(format))
             return nullptr;
-        return std::make_unique<metal::ArrayStorage>(numFloatChannels, width, height);
+        return std::make_unique<metal::ArrayStorage>(format, channels, width, height, depth);
     }
 
     void sampleTexture1D(float4& result, cudaTextureObject_t, float)

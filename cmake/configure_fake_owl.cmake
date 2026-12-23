@@ -1,13 +1,26 @@
 set(CONFIGURE_FAKE_OWL_DIR ${CMAKE_CURRENT_LIST_DIR} CACHE INTERNAL "")
 
-# Metal backend: compiles device code to a metallib (clang to IR with the
-# OptiX API on runtime calls, fake_owl_air, Apple's metal), linked with
-# fakeOwl's GPU runtime; returns its path in resultVar
-function(fake_owl_compile_metal targetName file resultVar linkLibraries)
-    get_filename_component(source ${file} ABSOLUTE)
-    set(base ${CMAKE_CURRENT_BINARY_DIR}/${targetName})
+# FAKE_OWL_METAL_DEVICE_PAYLOAD (default: FAKE_OWL_CUDA): pointers that
+# programs pass in ray payloads may point to buffers, not only to the stack
+# of the ray generation program (Metal has different pointers for the two)
 
-    # fakeOwl's own build, or an installed fakeOwl (owlConfig.cmake)
+# The C++ standard of device code: the project's, but at least C++17
+function(_fake_owl_device_std result target)
+    set(std ${CMAKE_CXX_STANDARD})
+    if (target)
+        get_target_property(targetStd ${target} CXX_STANDARD)
+        if (targetStd)
+            set(std ${targetStd})
+        endif()
+    endif()
+    if (NOT std OR std LESS 17 OR std EQUAL 98)
+        set(std 17)
+    endif()
+    set(${result} ${std} PARENT_SCOPE)
+endfunction()
+
+# (the tool, from fakeOwl's own build or an installed fakeOwl)
+macro(_fake_owl_air_tool)
     if (TARGET fake_owl_air)
         set(airTool $<TARGET_FILE:fake_owl_air>)
         set(airDepends fake_owl_air)
@@ -15,6 +28,65 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
         set(airTool ${FAKE_OWL_AIR_EXECUTABLE})
         set(airDepends ${FAKE_OWL_AIR_EXECUTABLE})
     endif()
+endmacro()
+
+# Metal backend: the kernels of a .cu file (host code, see
+# fake_owl_compile_kernels), a metallib as device programs' are
+function(fake_owl_compile_kernels_metal target file symbol base arch)
+    _fake_owl_air_tool()
+    set(payload)
+    if (FAKE_OWL_METAL_DEVICE_PAYLOAD OR (FAKE_OWL_CUDA AND NOT DEFINED FAKE_OWL_METAL_DEVICE_PAYLOAD))
+        set(payload --device-payload)
+    endif()
+    _fake_owl_device_std(std ${target})
+    execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
+    set(includes "$<TARGET_PROPERTY:${target},INCLUDE_DIRECTORIES>")
+    set(defines "$<TARGET_PROPERTY:${target},COMPILE_DEFINITIONS>")
+    get_source_file_property(options ${file} COMPILE_OPTIONS)
+    get_source_file_property(fileIncludes ${file} INCLUDE_DIRECTORIES)
+    if (NOT options)
+        set(options)
+    endif()
+    set(fileFlags)
+    if (fileIncludes)
+        foreach(dir ${fileIncludes})
+            list(APPEND fileFlags "$<$<BOOL:${dir}>:-I$<JOIN:${dir},$<SEMICOLON>-I>>")
+        endforeach()
+    endif()
+    # (the file's host code is compiled, too, with the C++ library that the
+    # host compiler uses)
+    add_custom_command(
+        OUTPUT ${base}.c
+        BYPRODUCTS ${base}.metallib
+        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++${std} -O2 -fexceptions -fdeclspec
+                -isysroot ${sdk} -nostdinc++ -isystem ${sdk}/usr/include/c++/v1
+                -D__CUDA_ARCH__=${arch} -DFAKE_OWL_DEVICE_IR "$<$<BOOL:${defines}>:-D$<JOIN:${defines},$<SEMICOLON>-D>>"
+                "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-DNDEBUG>"
+                ${options} ${fileFlags} "$<$<BOOL:${includes}>:-I$<JOIN:${includes},$<SEMICOLON>-I>>"
+                -w -MD -MF ${base}.d -MT ${base}.c -S -emit-llvm ${file} -o ${base}.ll
+        COMMAND ${airTool} ${base}.ll -o ${base}.air.ll --optix ${payload} --kernels ${base}.c ${symbol} ${base}.metallib
+        COMMAND xcrun -sdk macosx metal -c ${FAKE_OWL_METAL_TARGET} -Wno-override-module ${base}.air.ll -o ${base}.air
+        COMMAND xcrun -sdk macosx metal ${FAKE_OWL_METAL_TARGET} ${FAKE_OWL_METAL_RUNTIME} ${base}.air -o ${base}.metallib
+        DEPENDS ${file} ${airDepends} ${FAKE_OWL_METAL_RUNTIME}
+        DEPFILE ${base}.d
+        COMMENT "Compiling the kernels of ${file} for Metal"
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+endfunction()
+
+# Metal backend: compiles device code to a metallib (clang to IR with the
+# OptiX API on runtime calls, fake_owl_air, Apple's metal), linked with
+# fakeOwl's GPU runtime; returns its path in resultVar
+function(fake_owl_compile_metal targetName file resultVar linkLibraries)
+    get_filename_component(source ${file} ABSOLUTE)
+    set(base ${CMAKE_CURRENT_BINARY_DIR}/${targetName})
+
+    _fake_owl_air_tool()
+    set(payload)
+    if (FAKE_OWL_METAL_DEVICE_PAYLOAD OR (FAKE_OWL_CUDA AND NOT DEFINED FAKE_OWL_METAL_DEVICE_PAYLOAD))
+        set(payload --device-payload)
+    endif()
+    _fake_owl_device_std(std "")
     if (TARGET owl)
         set(includes "$<TARGET_PROPERTY:owl,INTERFACE_INCLUDE_DIRECTORIES>")
     else()
@@ -58,10 +130,10 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
 
     add_custom_command(
         OUTPUT ${base}.metallib
-        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++17 -O2 -fexceptions -fno-rtti -isysroot ${sdk}
+        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++${std} -O2 -fexceptions -fno-rtti -fdeclspec -isysroot ${sdk}
                 -D__CUDA_ARCH__=${fakeOwlCudaArch} -DFAKE_OWL_DEVICE_IR ${defines} -include cuda_runtime.h
                 "-I$<JOIN:${includes},;-I>" ${depfileFlags} -S -emit-llvm ${source} -o ${base}.ll
-        COMMAND ${airTool} ${base}.ll -o ${base}.air.ll --optix
+        COMMAND ${airTool} ${base}.ll -o ${base}.air.ll --optix ${payload}
         COMMAND xcrun -sdk macosx metal -c ${FAKE_OWL_METAL_TARGET} -Wno-override-module ${base}.air.ll -o ${base}.air
         COMMAND xcrun -sdk macosx metal ${FAKE_OWL_METAL_TARGET} ${FAKE_OWL_METAL_RUNTIME} ${base}.air -o ${base}.metallib
         DEPENDS ${source} ${airDepends} ${FAKE_OWL_METAL_RUNTIME}
@@ -77,11 +149,100 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
     set(${resultVar} ${base}.metallib PARENT_SCOPE)
 endfunction()
 
+# (what compiles of device code for WebGPU use)
+macro(_fake_owl_webgpu_options)
+    # Levels of traces in programs that run in a trace (WGSL has no
+    # recursion: the functions involved are copied per level)
+    if (NOT DEFINED FAKE_OWL_WEBGPU_MAX_TRACE_DEPTH)
+        set(FAKE_OWL_WEBGPU_MAX_TRACE_DEPTH 2)
+    endif()
+    # Device code is inlined more than clang's own threshold (225) does,
+    # which leaves larger functions as calls whose arguments go through the
+    # stack (private memory, slow on GPUs); what __noinline__ marks stays
+    # out of line. (Inlining all of it, as CUDA's compiler does, makes
+    # large kernels too big to compile: Visionaray's path tracer takes 35
+    # MB of WGSL with 100000, 3.7 MB with 5000, which traces as fast.)
+    # CUDA projects' programs may be much larger (barney's hit programs
+    # sample textures in about a hundred places): clang's threshold, and
+    # functions shared from a smaller size on (--outline-budget), without
+    # which the GPU's compiler takes minutes
+    if (NOT DEFINED FAKE_OWL_WEBGPU_INLINE_THRESHOLD)
+        if (FAKE_OWL_CUDA)
+            set(FAKE_OWL_WEBGPU_INLINE_THRESHOLD 225)
+        else()
+            set(FAKE_OWL_WEBGPU_INLINE_THRESHOLD 5000)
+        endif()
+    endif()
+    if (NOT DEFINED FAKE_OWL_WEBGPU_OUTLINE_BUDGET)
+        if (FAKE_OWL_CUDA)
+            set(FAKE_OWL_WEBGPU_OUTLINE_BUDGET 10000)
+        else()
+            set(FAKE_OWL_WEBGPU_OUTLINE_BUDGET 40000)
+        endif()
+    endif()
+    # (compiles that record the stack frame layout, see the script)
+    set(_fakeOwlFramesCompile ${CONFIGURE_FAKE_OWL_DIR}/fake_owl_compile_frames.cmake)
+
+    find_program(FAKE_OWL_WASM_LD wasm-ld
+        HINTS "${EMSCRIPTEN_ROOT_PATH}/../llvm/bin" "${EMSCRIPTEN_ROOT_PATH}/llvm/bin" "${EMSCRIPTEN_ROOT_PATH}/../bin")
+    if (NOT FAKE_OWL_WASM_LD)
+        message(FATAL_ERROR "wasm-ld not found (set FAKE_OWL_WASM_LD)")
+    endif()
+endmacro()
+
+# WebGPU backend: the kernels of a .cu file (host code, see
+# fake_owl_compile_kernels), as WGSL
+function(fake_owl_compile_kernels_webgpu target file symbol base arch)
+    _fake_owl_webgpu_options()
+    _fake_owl_device_std(std ${target})
+    set(includes "$<TARGET_PROPERTY:${target},INCLUDE_DIRECTORIES>")
+    set(defines "$<TARGET_PROPERTY:${target},COMPILE_DEFINITIONS>")
+    get_source_file_property(options ${file} COMPILE_OPTIONS)
+    get_source_file_property(fileIncludes ${file} INCLUDE_DIRECTORIES)
+    if (NOT options)
+        set(options)
+    endif()
+    set(fileFlags)
+    if (fileIncludes)
+        foreach(dir ${fileIncludes})
+            list(APPEND fileFlags "$<$<BOOL:${dir}>:-I$<JOIN:${dir},$<SEMICOLON>-I>>")
+        endforeach()
+    endif()
+    # (the file's host code is compiled, too: with exceptions, which
+    # Emscripten ignores by default. The linker drops it.)
+    add_custom_command(
+        OUTPUT ${base}.c
+        COMMAND ${CMAKE_COMMAND} -DRECORD=${base}.frames.yaml -P ${_fakeOwlFramesCompile} --
+                ${CMAKE_CXX_COMPILER} -x c++ -std=c++${std} -O2 -fdeclspec
+                -mllvm -inline-threshold=${FAKE_OWL_WEBGPU_INLINE_THRESHOLD}
+                -D__CUDA_ARCH__=${arch} -DFAKE_OWL_DEVICE_IR "$<$<BOOL:${defines}>:-D$<JOIN:${defines},$<SEMICOLON>-D>>"
+                "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-DNDEBUG>"
+                ${options} ${fileFlags} "$<$<BOOL:${includes}>:-I$<JOIN:${includes},$<SEMICOLON>-I>>"
+                -w -MD -MF ${base}.d -MT ${base}.c -c ${file} -o ${base}.o
+        COMMAND ${FAKE_OWL_WASM_LD} ${base}.o ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME} -o ${base}.wasm
+                --no-entry --export-if-defined=__heap_base --allow-undefined --global-base=3758096384 -z stack-size=0
+        COMMAND ${FAKE_OWL_WGSL_EXECUTABLE} ${base}.wasm --runtime ${FAKE_OWL_WEBGPU_RUNTIME}
+                --frame-layout ${base}.frames.yaml --frame-layout ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.frames.yaml
+                --outline-budget ${FAKE_OWL_WEBGPU_OUTLINE_BUDGET} ${FAKE_OWL_WEBGPU_TRANSLATOR_FLAGS} -o ${base}.wgsl --kernels ${symbol} ${base}.c
+        DEPENDS ${file} ${FAKE_OWL_WGSL_EXECUTABLE} ${FAKE_OWL_WEBGPU_RUNTIME} ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}
+        DEPFILE ${base}.d
+        COMMENT "Compiling the kernels of ${file} for WebGPU"
+        COMMAND_EXPAND_LISTS
+        VERBATIM)
+endfunction()
+
 # WebGPU backend: compiles device code to WGSL (em++ to a wasm32 object,
 # wasm-ld with the module's data at the device data base, fake_owl_wgsl
 # with the GPU runtime); the result, in resultVar, is a C file that defines
 # varName as the module's text
 function(fake_owl_compile_webgpu targetName file varName resultVar linkLibraries)
+    _fake_owl_webgpu_options()
+    _fake_owl_device_std(std "")
+    # (CUDA projects' headers may throw in host code)
+    set(languageFlags -fdeclspec)
+    if (NOT FAKE_OWL_CUDA)
+        list(APPEND languageFlags -fno-exceptions -fno-rtti)
+    endif()
     get_filename_component(source ${file} ABSOLUTE)
     set(base ${CMAKE_CURRENT_BINARY_DIR}/${targetName})
 
@@ -110,29 +271,6 @@ function(fake_owl_compile_webgpu targetName file varName resultVar linkLibraries
     if (DEFINED FAKE_OWL_CUDA_ARCH)
         set(fakeOwlCudaArch ${FAKE_OWL_CUDA_ARCH})
     endif()
-    # Levels of traces in programs that run in a trace (WGSL has no
-    # recursion: the functions involved are copied per level)
-    if (NOT DEFINED FAKE_OWL_WEBGPU_MAX_TRACE_DEPTH)
-        set(FAKE_OWL_WEBGPU_MAX_TRACE_DEPTH 2)
-    endif()
-    # Device code is inlined more than clang's own threshold (225) does,
-    # which leaves larger functions as calls whose arguments go through the
-    # stack (private memory, slow on GPUs); what __noinline__ marks stays
-    # out of line. (Inlining all of it, as CUDA's compiler does, makes
-    # large kernels too big to compile: Visionaray's path tracer takes 35
-    # MB of WGSL with 100000, 3.7 MB with 5000, which traces as fast.)
-    if (NOT DEFINED FAKE_OWL_WEBGPU_INLINE_THRESHOLD)
-        set(FAKE_OWL_WEBGPU_INLINE_THRESHOLD 5000)
-    endif()
-    # (compiles that record the stack frame layout, see the script)
-    set(_fakeOwlFramesCompile ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/fake_owl_compile_frames.cmake)
-
-    find_program(FAKE_OWL_WASM_LD wasm-ld
-        HINTS "${EMSCRIPTEN_ROOT_PATH}/../llvm/bin" "${EMSCRIPTEN_ROOT_PATH}/llvm/bin" "${EMSCRIPTEN_ROOT_PATH}/../bin")
-    if (NOT FAKE_OWL_WASM_LD)
-        message(FATAL_ERROR "wasm-ld not found (set FAKE_OWL_WASM_LD)")
-    endif()
-
     set(depfileArgs IMPLICIT_DEPENDS CXX ${source})
     set(depfileFlags)
     if (CMAKE_VERSION VERSION_GREATER_EQUAL 3.20)
@@ -144,7 +282,7 @@ function(fake_owl_compile_webgpu targetName file varName resultVar linkLibraries
     add_custom_command(
         OUTPUT ${base}_embedded.c
         COMMAND ${CMAKE_COMMAND} -DRECORD=${base}.frames.yaml -P ${_fakeOwlFramesCompile} --
-                ${CMAKE_CXX_COMPILER} -x c++ -std=c++17 -O2 -fno-exceptions -fno-rtti
+                ${CMAKE_CXX_COMPILER} -x c++ -std=c++${std} -O2 ${languageFlags}
                 -mllvm -inline-threshold=${FAKE_OWL_WEBGPU_INLINE_THRESHOLD}
                 -D__CUDA_ARCH__=${fakeOwlCudaArch} -DFAKE_OWL_DEVICE_IR ${defines} -include cuda_runtime.h
                 "-I$<JOIN:${includes},;-I>" ${depfileFlags} -c ${source} -o ${base}.o
@@ -152,7 +290,7 @@ function(fake_owl_compile_webgpu targetName file varName resultVar linkLibraries
                 --no-entry --export-all --allow-undefined --global-base=3758096384 -z stack-size=0
         COMMAND ${FAKE_OWL_WGSL_EXECUTABLE} ${base}.wasm --runtime ${FAKE_OWL_WEBGPU_RUNTIME}
                 --frame-layout ${base}.frames.yaml --frame-layout ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}.frames.yaml
-                --max-trace-depth ${FAKE_OWL_WEBGPU_MAX_TRACE_DEPTH} ${FAKE_OWL_WEBGPU_TRANSLATOR_FLAGS}
+                --max-trace-depth ${FAKE_OWL_WEBGPU_MAX_TRACE_DEPTH} --outline-budget ${FAKE_OWL_WEBGPU_OUTLINE_BUDGET} ${FAKE_OWL_WEBGPU_TRANSLATOR_FLAGS}
                 -o ${base}.wgsl --embed ${varName} ${base}_embedded.c
         DEPENDS ${source} ${FAKE_OWL_WGSL_EXECUTABLE} ${FAKE_OWL_WEBGPU_RUNTIME} ${FAKE_OWL_WEBGPU_DEVICE_RUNTIME}
         ${depfileArgs}
@@ -263,3 +401,57 @@ macro(fake_owl_compile_and_embed output_var file)
     endif()
 
 endmacro()
+
+# Compiles the device code of a .cu file of a target (its generated C++ file,
+# see nvidia_owl_compat.cmake) to a kernel module; resultVar is set to a C
+# file that defines symbol as its FakeOwlKernelModule (see fake/cuda.h). Uses
+# the target's include directories, definitions and options.
+function(fake_owl_compile_kernels target file symbol resultVar)
+    get_filename_component(name ${file} NAME_WE)
+    set(kernelsTarget ${target}_${name}_kernels)
+    set(base ${CMAKE_CURRENT_BINARY_DIR}/${kernelsTarget})
+    set(${resultVar} ${base}.c PARENT_SCOPE)
+
+    set(fakeOwlCudaArch 600)
+    if (DEFINED FAKE_OWL_CUDA_ARCH)
+        set(fakeOwlCudaArch ${FAKE_OWL_CUDA_ARCH})
+    endif()
+
+    if (FAKE_OWL_BACKEND STREQUAL "webgpu")
+        fake_owl_compile_kernels_webgpu(${target} ${file} ${symbol} ${base} ${fakeOwlCudaArch})
+        return()
+    elseif (FAKE_OWL_BACKEND STREQUAL "metal")
+        fake_owl_compile_kernels_metal(${target} ${file} ${symbol} ${base} ${fakeOwlCudaArch})
+        return()
+    endif()
+
+    add_library(${kernelsTarget} SHARED EXCLUDE_FROM_ALL ${file})
+    target_include_directories(${kernelsTarget} PRIVATE $<TARGET_PROPERTY:${target},INCLUDE_DIRECTORIES>)
+    target_compile_definitions(${kernelsTarget} PRIVATE
+        $<TARGET_PROPERTY:${target},COMPILE_DEFINITIONS> __CUDA_ARCH__=${fakeOwlCudaArch})
+    target_compile_options(${kernelsTarget} PRIVATE $<TARGET_PROPERTY:${target},COMPILE_OPTIONS>
+        -ffunction-sections -fdata-sections)
+    get_target_property(std ${target} CXX_STANDARD)
+    if (std)
+        set_target_properties(${kernelsTarget} PROPERTIES CXX_STANDARD ${std} CXX_STANDARD_REQUIRED ON)
+    endif()
+    # Only kernels are exported (__global__): the host code of the file, and
+    # what it needs from elsewhere, is dropped
+    set_target_properties(${kernelsTarget} PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+    if (APPLE)
+        target_link_options(${kernelsTarget} PRIVATE -Wl,-undefined,dynamic_lookup -Wl,-dead_strip)
+        set(appleNm -DAPPLE_NM=ON)
+    else()
+        target_link_options(${kernelsTarget} PRIVATE -Wl,--gc-sections)
+    endif()
+    target_link_libraries(${kernelsTarget} PRIVATE owl::owl)
+
+    find_program(FAKE_OWL_CXXFILT NAMES c++filt llvm-cxxfilt REQUIRED)
+    add_custom_command(OUTPUT ${base}.c
+        COMMAND ${CMAKE_COMMAND} -DLIBRARY=$<TARGET_FILE:${kernelsTarget}> -DSYMBOL=${symbol} -DOUTPUT=${base}.c
+                -DNM=${CMAKE_NM} -DCXXFILT=${FAKE_OWL_CXXFILT} ${appleNm}
+                -P ${CONFIGURE_FAKE_OWL_DIR}/fake_owl_embed_kernels.cmake
+        DEPENDS ${kernelsTarget} ${CONFIGURE_FAKE_OWL_DIR}/fake_owl_embed_kernels.cmake
+        COMMENT "Embedding the kernels of ${name}"
+        VERBATIM)
+endfunction()

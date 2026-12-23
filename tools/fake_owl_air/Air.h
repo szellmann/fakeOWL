@@ -42,6 +42,14 @@ namespace air
         // runtime function (named <runtimePrefix>...) gets as first argument
         bool passState = false;
         std::string runtimePrefix = "fakeOwl";
+        // Integers converted to pointers (pointers to per-ray data in
+        // payload registers) are device pointers: ray generation programs
+        // may pass pointers to rays in buffers. Stack variables whose
+        // pointers are converted to integers are moved to device memory
+        // (see moveEscapingAllocas() in Prepare.cpp). All modules of a
+        // launch must agree. Unset: they point to ray generation's stack,
+        // which is faster
+        bool devicePayload = false;
         // OptiX programs: each also gets a visible function, named
         // fakeOwlVisible_<moduleTag>_<frame size>_<program> (frame: see
         // moveEscapingAllocas() in Prepare.cpp), that launches whose
@@ -72,7 +80,14 @@ namespace air
     }
 
     // The OptiX programs defined in the module (__raygen__..., etc.)
-    std::vector<Entry> optixPrograms(const llvm::Module& module);
+    std::vector<Entry> optixPrograms(llvm::Module& module);
+
+    // CUDA kernels: their entry points (fake::KernelEntry, see fake/cuda.h),
+    // (const void* args), called by id through fakeOwlCallKernel(state, id,
+    // args); by name
+    inline constexpr const char* KernelEntryName = "18fakeOwlKernelEntry";
+    bool isKernel(llvm::StringRef name);
+    std::vector<std::string> kernels(const llvm::Module& module);
 
     // Errors are collected, not thrown: the tool reports all of them
     struct Diagnostics

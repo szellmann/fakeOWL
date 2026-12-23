@@ -58,16 +58,6 @@ namespace fake
                 return AddressMode::Mirror;
         }
 
-        static AddressMode toAddressMode(cudaTextureAddressMode mode)
-        {
-            if (mode == cudaAddressModeWrap)
-                return AddressMode::Wrap;
-            else if (mode == cudaAddressModeMirror)
-                return AddressMode::Mirror;
-            else
-                return AddressMode::Clamp; // clamp and border
-        }
-
         //--- Sampling ------------------------------------
 
         inline float remap(float coord, int N, AddressMode mode)
@@ -317,54 +307,6 @@ namespace fake
             return storage;
         }
 
-        class ArrayStorage : public fake::ArrayStorage
-        {
-        public:
-            ArrayStorage(unsigned numFloatChannels, size_t width, size_t height)
-                : numChannels(numFloatChannels)
-                , width(width)
-                , texels(numFloatChannels * width * std::max<size_t>(height, 1))
-            {
-            }
-
-            char* data() override
-            {
-                return (char*)texels.data();
-            }
-
-            const void* createAccessor(const cudaTextureDesc& desc) override
-            {
-                accessors.emplace_back(new Accessor);
-                Accessor& acc = *accessors.back();
-
-                if (numChannels != 4)
-                {
-                    FAKE_LOG(fake::logging::Level::Error)
-                            << "Embree backend: texture objects only support float4 arrays, "
-                            << "this one samples as 0";
-                    return &acc; // not valid: samples as 0
-                }
-
-                // Like the Visionaray backend: viewed as a 1D float4 texture,
-                // coordinates are always normalized
-                acc.type = TexelType::RGBA32F;
-                acc.texels = texels.data();
-                acc.size[0] = (int)width;
-                acc.linear = desc.filterMode != cudaFilterModePoint;
-                acc.addressMode = toAddressMode(desc.addressMode[0]);
-                acc.sRGB = desc.sRGB != 0;
-                acc.valid = true;
-
-                return &acc;
-            }
-
-        private:
-            unsigned numChannels;
-            size_t width;
-            std::vector<float> texels;
-            std::vector<std::unique_ptr<Accessor>> accessors;
-        };
-
         // The accessor of a texture object, nullptr if it cannot be sampled
         inline const Accessor* getAccessor(cudaTextureObject_t obj)
         {
@@ -411,19 +353,17 @@ namespace fake
                                      filterMode, addressMode, colorSpace);
     }
 
-    std::unique_ptr<ArrayStorage> createArrayStorage(
-            unsigned numFloatChannels,
-            size_t   width,
-            size_t   height)
+    std::unique_ptr<ArrayStorage> createArrayStorage(const cudaChannelFormatDesc& format, size_t width,
+                                                     size_t height, size_t depth)
     {
-        if (numFloatChannels < 1 || numFloatChannels > 4)
-            return nullptr;
-
-        return std::make_unique<embree::ArrayStorage>(numFloatChannels, width, height);
+        return createSampledArrayStorage(format, width, height, depth);
     }
 
     void sampleTexture1D(float4& result, cudaTextureObject_t obj, float tcx)
     {
+        if (sampleArrayTexture(result, obj, tcx, 0.f, 0.f))
+            return;
+
         const embree::Accessor* acc = embree::getAccessor(obj);
 
         if (acc == nullptr || (acc->type != embree::TexelType::RGBA8 && acc->type != embree::TexelType::RGBA32F))
@@ -438,6 +378,9 @@ namespace fake
 
     void sampleTexture2D(float4& result, cudaTextureObject_t obj, float tcx, float tcy)
     {
+        if (sampleArrayTexture(result, obj, tcx, tcy, 0.f))
+            return;
+
         const embree::Accessor* acc = embree::getAccessor(obj);
 
         if (acc == nullptr || (acc->type != embree::TexelType::RGBA8 && acc->type != embree::TexelType::RGBA32F))
@@ -452,6 +395,13 @@ namespace fake
 
     void sampleTexture3D(float& result, cudaTextureObject_t obj, float tcx, float tcy, float tcz)
     {
+        float4 v;
+        if (sampleArrayTexture(v, obj, tcx, tcy, tcz))
+        {
+            result = v.x;
+            return;
+        }
+
         const embree::Accessor* acc = embree::getAccessor(obj);
 
         float coord[3] = { tcx, tcy, tcz };
@@ -462,6 +412,16 @@ namespace fake
             result = embree::sample<float, 1, 3>(*acc, coord).v[0];
         else
             result = 0.f;
+    }
+
+    void sampleTexture3D(float4& result, cudaTextureObject_t obj, float tcx, float tcy, float tcz)
+    {
+        if (sampleArrayTexture(result, obj, tcx, tcy, tcz))
+            return;
+
+        // (OWL's 3D textures have one channel here)
+        result = { 0.f, 0.f, 0.f, 1.f };
+        sampleTexture3D(result.x, obj, tcx, tcy, tcz);
     }
 
 } // fake

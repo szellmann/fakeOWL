@@ -850,21 +850,24 @@ namespace air
             std::string state = ptrType(SpaceThread) + " %state";
             std::string boundsParams = ", " + ptrType(SpaceDevice) + " %geomData, " + ptrType(SpaceThread)
                     + " %bounds, i32 %primID";
+            std::string kernelParams = ", " + ptrType(SpaceDevice) + " %args";
             auto dispatcher = [&](const char* name, const char* prefix)
             {
-                bool bounds = std::string(prefix) == "__boundsFunc__";
+                bool kernel = prefix == nullptr;
+                std::string moreParams = kernel ? kernelParams
+                        : std::string(prefix) == "__boundsFunc__" ? boundsParams : "";
                 std::map<uint32_t, std::string> ids;
                 for (const Entry& e : options.entries)
                 {
-                    if (e.name.find(prefix) != 0)
+                    if (kernel ? !isKernel(e.name) : e.name.find(prefix) != 0)
                         continue;
                     uint32_t id = programId(e.name);
                     if (ids.count(id))
                         diag.error("programs " + ids[id] + " and " + e.name + " have the same id");
                     ids[id] = e.name;
                 }
-                std::string params = state + ", i32 %id" + (bounds ? boundsParams : "");
-                std::string args = state + (bounds ? boundsParams : "");
+                std::string params = state + ", i32 %id" + moreParams;
+                std::string args = state + moreParams;
                 out << "define void @" << name << "(" << params << ") #0 {\n";
                 out << "entry:\n  switch i32 %id, label %done [";
                 unsigned n = 0;
@@ -885,11 +888,12 @@ namespace air
             dispatcher("fakeOwlCallIntersection", "__intersection__");
             dispatcher("fakeOwlCallMiss", "__miss__");
             dispatcher("fakeOwlCallBounds", "__boundsFunc__");
+            dispatcher("fakeOwlCallKernel", nullptr);
 
             // Visible functions of the programs (see Options::moduleTag)
             for (const Entry& e : options.entries)
             {
-                if (e.name.find("__boundsFunc__") == 0)
+                if (e.name.find("__boundsFunc__") == 0 || isKernel(e.name))
                     continue;
                 // ..._<frame size>_<program>: the host sizes the
                 // per-thread stacks of frames with it

@@ -35,7 +35,7 @@ namespace fake
         virtual void refit() = 0;
 
         // A handle to retrieve the traversable for this accel
-        TraversableHandle traversableHandle = { nullptr, nullptr, uint64_t(-1) };
+        TraversableHandle traversableHandle = 0;
     };
 
     // Creates an empty accel of the backend this library was built with

@@ -28,6 +28,11 @@ struct Uniforms
     bandStride: u32,
     pad1: u32,
     pad2: u32,
+    // Kernels: the grid and block dimensions; dimX is the number of
+    // threads, originY the first thread of this dispatch (which run up to
+    // 65535 workgroups)
+    grid: vec4u,
+    block: vec4u,
 }
 
 @group(0) @binding(0) var<storage, read_write> heap: array<u32>;
@@ -153,6 +158,11 @@ fn ld64(a: u32) -> vec2u
 fn ld8(a: u32) -> u32 { return (ldw(a & ~3u) >> ((a & 3u) * 8u)) & 0xffu; }
 fn ld16(a: u32) -> u32 { return ld32(a) & 0xffffu; }
 
+// Parts of words, and atomics. Pipelines whose threads change words of the
+// heap together (//@atomic-heap, see fake_owl_wgsl) have a heap of atomics:
+// WebGPULibrary.js then replaces the part between the plain markers with the
+// one in comments, and the heap's loads and stores with atomic ones.
+//@plain-begin
 fn st8(a: u32, v: u32)
 {
     let w = a & ~3u;
@@ -167,6 +177,57 @@ fn st16(a: u32, v: u32)
     let s = (a & 3u) * 8u;
     stw(w, (ldw(w) & ~(0xffffu << s)) | ((v & 0xffffu) << s));
 }
+
+fn imp_fakeOwlAtomicAdd(a: u32, v: u32) -> u32 { let o = ldw(a); stw(a, o + v); return o; }
+fn imp_fakeOwlAtomicAddF32(a: u32, v: f32) -> f32 { let o = bitcast<f32>(ldw(a)); stw(a, bitcast<u32>(o + v)); return o; }
+fn imp_fakeOwlAtomicCAS(a: u32, c: u32, v: u32) -> u32 { let o = ldw(a); if (o == c) { stw(a, v); } return o; }
+//@plain-end
+//@atomic-begin
+//| fn stBits(a: u32, mask: u32, v: u32)
+//| {
+//|     if (a >= DataBase) { stw(a, (ldw(a) & ~mask) | v); return; }
+//|     // (other threads may change the word's other bits meanwhile, and only those)
+//|     let i = a >> 2u;
+//|     atomicAnd(&heap[i], ~mask | v);
+//|     atomicOr(&heap[i], v);
+//|     markSt(a);
+//| }
+//| fn st8(a: u32, v: u32)
+//| {
+//|     let s = (a & 3u) * 8u;
+//|     stBits(a & ~3u, 0xffu << s, (v & 0xffu) << s);
+//| }
+//| fn st16(a: u32, v: u32)
+//| {
+//|     if ((a & 3u) == 3u) { st8(a, v); st8(a + 1u, v >> 8u); return; }
+//|     let s = (a & 3u) * 8u;
+//|     stBits(a & ~3u, 0xffffu << s, (v & 0xffffu) << s);
+//| }
+//| fn imp_fakeOwlAtomicAdd(a: u32, v: u32) -> u32
+//| {
+//|     if (a >= DataBase) { let o = ldw(a); stw(a, o + v); return o; }
+//|     markSt(a);
+//|     return atomicAdd(&heap[a >> 2u], v);
+//| }
+//| fn imp_fakeOwlAtomicCAS(a: u32, c: u32, v: u32) -> u32
+//| {
+//|     if (a >= DataBase) { let o = ldw(a); if (o == c) { stw(a, v); } return o; }
+//|     markSt(a);
+//|     loop {
+//|         let r = atomicCompareExchangeWeak(&heap[a >> 2u], c, v);
+//|         if (r.exchanged || r.old_value != c) { return r.old_value; }
+//|     }
+//| }
+//| fn imp_fakeOwlAtomicAddF32(a: u32, v: f32) -> f32
+//| {
+//|     var o = ldw(a);
+//|     loop {
+//|         let r = imp_fakeOwlAtomicCAS(a, o, bitcast<u32>(bitcast<f32>(o) + v));
+//|         if (r == o) { return bitcast<f32>(o); }
+//|         o = r;
+//|     }
+//| }
+//@atomic-end
 
 fn st32(a: u32, v: u32)
 {
@@ -225,6 +286,8 @@ fn memFill(d: u32, v: u32, n: u32)
 fn imp_memcpy(d: u32, s: u32, n: u32) -> u32 { memCopy(d, s, n); return d; }
 fn imp_memmove(d: u32, s: u32, n: u32) -> u32 { memCopy(d, s, n); return d; }
 fn imp_memset(d: u32, v: u32, n: u32) -> u32 { memFill(d, v, n); return d; }
+fn imp_sincosf(x: f32, s: u32, c: u32) { stw(s, bitcast<u32>(sin(x))); stw(c, bitcast<u32>(cos(x))); }
+fn imp_sincos(x: f32, s: u32, c: u32) { st64w(s, f32ToF64Bits(sin(x))); st64w(c, f32ToF64Bits(cos(x))); }
 
 //@permodule-end
 
@@ -465,8 +528,28 @@ fn imp_log1pf(x: f32) -> f32 { return select(log(1.0f + x), x - 0.5f * x * x, ab
 fn imp_asinhf(x: f32) -> f32 { return asinh(x); }
 fn imp_acoshf(x: f32) -> f32 { return acosh(x); }
 fn imp_atanhf(x: f32) -> f32 { return atanh(x); }
-fn imp_ldexpf(x: f32, e: u32) -> f32 { return ldexp(x, bitcast<i32>(e)); }
+// (multiplications: Metal compiles ldexp() to a lot of code, and half
+// decoders call it once per value)
+fn pow2(e: i32) -> f32 { return bitcast<f32>(u32(e + 127) << 23u); }
+fn imp_ldexpf(x: f32, e: u32) -> f32
+{
+    let n = clamp(bitcast<i32>(e), -252, 254);
+    let h = n >> 1u;
+    return x * pow2(h) * pow2(n - h);
+}
 fn imp_tanh(x: f32) -> f32 { return tanh(x); }
+fn imp_nextafterf(x: f32, y: f32) -> f32
+{
+    if (x != x || y != y) { return x + y; }
+    if (x == y) { return y; }
+    let b = bitcast<u32>(x);
+    // (the smallest normal number next to zero: denormals may be flushed)
+    if ((b & 0x7fffffffu) == 0u) { return f32Copysign(bitcast<f32>(0x00800000u), y); }
+    return bitcast<f32>(select(b - 1u, b + 1u, (y > x) == (x > 0.0f)));
+}
+fn imp_fmaf(x: f32, y: f32, z: f32) -> f32 { return fma(x, y, z); }
+fn imp_fma(x: f32, y: f32, z: f32) -> f32 { return fma(x, y, z); }
+fn imp_ldexp(x: f32, e: u32) -> f32 { return imp_ldexpf(x, e); }
 fn imp_lroundf(x: f32) -> u32 { return bitcast<u32>(i32(imp_roundf(x))); }
 
 // ---- launch ----
@@ -485,10 +568,50 @@ fn imp_fakeOwlClock() -> vec2u { return vec2u(0u); }
 fn initThread()
 {
     rt_stackPointer = StackBase + StackWords * 4u;
-    if (U.pad1 == 0xffffffffu) { dirty[0] = 0u; atomicStore(&stored[0], 0u); } // (never: the entry points use the bindings)
+    if (U.pad1 == 0xffffffffu) { heap[0] = 0u; ddata[0] = 0u; dirty[0] = 0u; atomicStore(&stored[0], 0u); } // (never: the entry points use the bindings)
+}
+
+// The CUDA built-in variables of kernels
+var<private> rt_threadIdx: vec3u;
+var<private> rt_blockIdx: vec3u;
+var<private> rt_blockDim: vec3u;
+var<private> rt_gridDim: vec3u;
+fn imp_fakeOwlThreadIdx(d: u32) -> u32 { return rt_threadIdx[min(d, 2u)]; }
+fn imp_fakeOwlBlockIdx(d: u32) -> u32 { return rt_blockIdx[min(d, 2u)]; }
+fn imp_fakeOwlBlockDim(d: u32) -> u32 { return rt_blockDim[min(d, 2u)]; }
+fn imp_fakeOwlGridDim(d: u32) -> u32 { return rt_gridDim[min(d, 2u)]; }
+
+// Bounds programs run by their kernels: the thread of a primitive
+fn startBoundsThread(primID: u32)
+{
+    rt_threadIdx = vec3u(primID, 0u, 0u);
+    rt_blockIdx = vec3u(0u);
+    rt_blockDim = vec3u(1u);
+    rt_gridDim = vec3u(1u);
 }
 
 // ---- entry points ----
+
+//@kernels-begin
+// Kernels (whose entry points fake_owl_wgsl writes): threads by the blocks'
+// index, then theirs in the block. False: no such thread
+fn startKernelThread(wg: vec3u, li: u32) -> bool
+{
+    let i = U.originY + wg.x * 64u + li;
+    if (i >= U.dimX) { return false; }
+    let bs = U.block.x * U.block.y * U.block.z;
+    let t = i % bs;
+    let b = i / bs;
+    rt_threadIdx = vec3u(t % U.block.x, t / U.block.x % U.block.y, t / (U.block.x * U.block.y));
+    rt_blockIdx = vec3u(b % U.grid.x, b / U.grid.x % U.grid.y, b / (U.grid.x * U.grid.y));
+    rt_blockDim = U.block.xyz;
+    rt_gridDim = U.grid.xyz;
+    initThread();
+    return true;
+}
+
+//@kernels-end
+//@rays-begin
 
 // Ray generation programs, for each pixel (in tiles of bands of rows)
 const BandRows: u32 = 8u;
@@ -522,3 +645,4 @@ fn fakeOwlBoundsLaunch(@builtin(global_invocation_id) gid: vec3u)
         fakeOwlDeviceBounds(i);
     }
 }
+//@rays-end

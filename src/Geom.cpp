@@ -4,9 +4,11 @@
 #include "AnyHit.h"
 #include "Bounds.h"
 #include "ClosestHit.h"
+#include "DataType.h"
 #include "Geom.h"
 #include "Intersect.h"
 #include "Logging.h"
+#include "Memory.h"
 #include "Program.h"
 
 namespace fake
@@ -64,9 +66,7 @@ namespace fake
     {
         if (rayType >= closestHit.size())
         {
-            FAKE_LOG(fake::logging::Level::Error) << "rayType " << rayType
-                                                  << " exceeds rayType count:"
-                                                  << closestHit.size();
+            // That's _not_ an error, either (all work may be done in any-hit programs)
             return nullptr;
         }
 
@@ -153,6 +153,13 @@ namespace fake
     std::size_t TrianglesGeom::getVertexCount() const
     {
         return vertexCount;
+    }
+
+    void TrianglesGeom::readBuffers() const
+    {
+        for (const Buffer* b : { vertices, indices })
+            if (b != nullptr)
+                fakeOwlMemoryRead(b->dataPtr, b->numElems * GetDataTypeInfo(b->dataType).sizeInBytes);
     }
 
     owl::vec3i TrianglesGeom::getIndex(std::size_t index)

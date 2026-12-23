@@ -29,25 +29,25 @@ namespace fake
     static Traversable traversables[MaxTraversables];
     static std::size_t numTraversables = 0;
 
+    // The module of the ray gen program being launched
+    static Module* currentModule = nullptr;
+
     TraversableHandle registerTraversable(Traversable traversable)
     {
         assert(numTraversables < MaxTraversables);
-        traversable.handle = { nullptr, &traversables[0], (uint64_t)numTraversables };
+        traversable.handle = TraversableHandle(numTraversables + 1);
         traversables[numTraversables++] = traversable;
         return traversable.handle;
     }
 
     Traversable& getTraversable(TraversableHandle handle)
     {
-        return traversables[handle.index];
+        return traversables[getTraversableIndex(handle)];
     }
 
     void traversablesSetCurrentModule(Module* module)
     {
-        for (std::size_t i = 0; i < numTraversables; ++i)
-        {
-            traversables[i].handle.currentModule = (void*)module;
-        }
+        currentModule = module;
     }
 
     Traversable* getTraversableList()
@@ -78,7 +78,7 @@ void optixTrace(OptixTraversableHandle handle,
                 unsigned int & p0,
                 unsigned int & p1)
 {
-    if (handle.traversables == nullptr)
+    if (handle == 0 || handle > fake::numTraversables)
         return;
 
     fake::TraceRay ray;
@@ -92,8 +92,7 @@ void optixTrace(OptixTraversableHandle handle,
     ray.p0 = &p0;
     ray.p1 = &p1;
 
-    fake::Traversable* traversables = (fake::Traversable*)handle.traversables;
-    fake::Traversable traversable = traversables[handle.index];
+    fake::Traversable traversable = fake::getTraversable(handle);
 
     fake::TraceHit hr;
     fake::traceRay(traversable, ray, hr);
@@ -130,10 +129,8 @@ void optixTrace(OptixTraversableHandle handle,
     }
     else
     {
-        if (traversable.handle.currentModule != nullptr)
+        if (fake::Module* module = fake::currentModule)
         {
-            fake::Module* module = (fake::Module*)traversable.handle.currentModule;
-
             if (module->haveMissProg(0/*TODO: rayType*/))
             {
                 fake::Miss* missProg = module->getMissProg(0/*TODO*/);

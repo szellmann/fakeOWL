@@ -41,6 +41,9 @@ extern "C"
     void fakeOwlCallRayGen(uint32_t id);
     void fakeOwlCallClosestHit(uint32_t id);
     void fakeOwlCallAnyHit(uint32_t id);
+    // (of user geometry: these run in intersection programs, which should
+    // not get a copy of the triangles' any-hit programs)
+    void fakeOwlCallUserAnyHit(uint32_t id);
     void fakeOwlCallIntersection(uint32_t id);
     void fakeOwlCallMiss(uint32_t id);
     void fakeOwlCallBounds(uint32_t id, const void* geomData, float* bounds, int primID);
@@ -136,6 +139,7 @@ namespace
     // The candidate hit (S()->cur): runs the any-hit program, and makes it
     // the closest hit unless that ignored it. Returns whether it was
     // accepted.
+    template <bool User>
     bool accept()
     {
         State* s = S();
@@ -150,7 +154,10 @@ namespace
             s->sbtData = cand.rec->sbtData;
             s->tmax = cand.t; // optixGetRayTmax() in any-hit programs
             s->ignored = 0;
-            fakeOwlCallAnyHit(cand.rec->anyHit);
+            if constexpr (User)
+                fakeOwlCallUserAnyHit(cand.rec->anyHit);
+            else
+                fakeOwlCallAnyHit(cand.rec->anyHit);
             s->tmax = tmax;
             if (s->ignored)
                 return false;
@@ -199,6 +206,37 @@ namespace
         const Instance* inst = nullptr;    // being traversed
         const Instance* hitInst = nullptr; // of the closest hit
         const Group* hitGroup = nullptr;
+
+        // Triangles with any-hit programs: the traversal finds the closest
+        // candidate, whose program runs after it (OptiX leaves the order
+        // of any-hit programs open). If that ignores the hit, the ray is
+        // traversed again for the next candidate, in the order of t, then
+        // instance, geometry and primitive. So the program has one call in
+        // the trace, not one in each traversal: GPU compilers inline it.
+        struct Candidate
+        {
+            float t;
+            const Instance* inst = nullptr; // none: no candidate
+            unsigned geom = 0;
+            unsigned prim = 0;
+
+            bool before(const Candidate& c) const
+            {
+                if (t != c.t)
+                    return t < c.t;
+                if (inst != c.inst)
+                    return inst < c.inst;
+                if (geom != c.geom)
+                    return geom < c.geom;
+                return prim < c.prim;
+            }
+        };
+        Candidate pending;
+        Candidate ignored; // the last one ignored
+        const Group* pendingGroup = nullptr;
+        float pendingU = 0.f;
+        float pendingV = 0.f;
+        unsigned pendingKind = 0;
     };
 
     // After a program accepted a hit (S()->committed)
@@ -263,31 +301,21 @@ namespace
 
             if (grp->anyHit && !(tv->rayFlags & RayFlagDisableAnyHit))
             {
-                // any-hit programs see the candidate through the State
-                State* s = S();
-                if (flat != nullptr)
-                {
-                    // (the ray in the instance's space, see traverseInstance)
-                    const mat4x3 worldToObject = heapLoad(inst->worldToObject);
-                    s->objectOrigin = xfmPoint(worldToObject, r.ori);
-                    s->objectDir = xfmVector(worldToObject, r.dir);
-                }
-                Hit& cand = s->cur;
-                cand.rec = hitRecord(*grp, geom);
-                cand.inst = inst;
-                cand.primID = tri.prim_id;
-                cand.geomIndex = geom;
-                cand.hitKind = hitKind;
+                Trav::Candidate cand;
                 cand.t = hr.t;
-                cand.u = hr.u;
-                cand.v = hr.v;
-                std::memcpy(&cand.attribs[0], &hr.u, 4);
-                std::memcpy(&cand.attribs[1], &hr.v, 4);
-                s->tmax = tv->t;
-                s->terminated = 0;
-                hr.hit = accept();
+                cand.inst = inst;
+                cand.geom = geom;
+                cand.prim = tri.prim_id;
+                hr.hit = (tv->pending.inst == nullptr || cand.before(tv->pending))
+                        && (tv->ignored.inst == nullptr || tv->ignored.before(cand));
                 if (hr.hit)
-                    acceptedByProgram(*tv);
+                {
+                    tv->pending = cand;
+                    tv->pendingGroup = grp;
+                    tv->pendingU = hr.u;
+                    tv->pendingV = hr.v;
+                    tv->pendingKind = hitKind;
+                }
                 return hr;
             }
 
@@ -335,7 +363,8 @@ namespace
             {
                 acceptedByProgram(*tv);
                 hr.hit = true;
-                hr.t = tv->t;
+                // (terminated: closer than all, so the traversal ends)
+                hr.t = tv->terminated ? r.tmin : tv->t;
                 hr.prim_id = prim.prim_id;
                 hr.geom_id = prim.geom_id;
             }
@@ -360,6 +389,10 @@ namespace
         ir.dir = xfmVector(worldToObject, r.dir);
         ir.tmin = r.tmin;
         ir.tmax = min(r.tmax, tv.t);
+        // (intersection programs also report hits behind a candidate, which
+        // may be ignored)
+        if (g->kind == GkTriangles && tv.pending.inst != nullptr)
+            ir.tmax = min(ir.tmax, tv.pending.t);
 
         GeomIntersector isect;
         isect.group = g;
@@ -368,14 +401,11 @@ namespace
         // there, instead of visiting the nodes closer than it, too: the
         // intersectors report only hits that count (any-hit programs
         // accepted them), as OptiX terminates on the first of those
-        const bool firstHit = (tv.rayFlags & RayFlagTerminateOnFirstHit) != 0;
+        // (the closest is needed where any-hit programs may ignore it)
+        const bool firstHit = (tv.rayFlags & RayFlagTerminateOnFirstHit) != 0
+                && (g->kind != GkTriangles || !g->anyHit || (tv.rayFlags & RayFlagDisableAnyHit));
         if (g->kind == GkTriangles)
         {
-            if (g->anyHit)
-            {
-                S()->objectOrigin = ir.ori; // (for any-hit programs)
-                S()->objectDir = ir.dir;
-            }
 #if FAKE_OWL_WEBGPU_CWBVH
             if (firstHit)
                 intersect_ray1_cwbvh<detail::AnyHit>(ir, g->triangles, isect);
@@ -388,14 +418,13 @@ namespace
                 intersect<detail::ClosestHit>(ir, g->triangles, isect);
 #endif
         }
-        else if (g->kind == GkUser)
+        else if (g->kind == GkUser && tv.ignored.inst == nullptr) // (once)
         {
             S()->objectOrigin = ir.ori; // (for intersection programs)
             S()->objectDir = ir.dir;
-            if (firstHit)
-                intersect<detail::AnyHit>(ir, g->user, isect);
-            else
-                intersect<detail::ClosestHit>(ir, g->user, isect);
+            // (one traversal for both kinds of rays: one copy of the
+            // intersection programs)
+            intersect<detail::ClosestHit>(ir, g->user, isect);
         }
     }
 
@@ -521,6 +550,8 @@ extern "C" void fakeOwlTrace(uint64_t traversable,
         r.dir = vec3(dx, dy, dz);
         r.tmin = tmin;
         r.tmax = tmax;
+        for (;;)
+        {
         if (g->flat.num_nodes() != 0)
         {
             // one BVH over the triangles of all instances, in world space
@@ -529,37 +560,78 @@ extern "C" void fakeOwlTrace(uint64_t traversable,
             isect.tv = &tv;
             isect.flat = g->instanceData;
 #if FAKE_OWL_WEBGPU_CWBVH
-            if (rayFlags & RayFlagTerminateOnFirstHit) // (see traverseInstance)
+            if ((rayFlags & RayFlagTerminateOnFirstHit) && (!g->anyHit || (rayFlags & RayFlagDisableAnyHit))) // (see traverseInstance)
                 intersect_ray1_cwbvh<detail::AnyHit>(r, g->flat, isect);
             else
                 intersect_ray1_cwbvh<detail::ClosestHit>(r, g->flat, isect);
 #else
-            if (rayFlags & RayFlagTerminateOnFirstHit)
+            if ((rayFlags & RayFlagTerminateOnFirstHit) && (!g->anyHit || (rayFlags & RayFlagDisableAnyHit)))
                 intersect<detail::AnyHit>(r, g->flat, isect);
             else
                 intersect<detail::ClosestHit>(r, g->flat, isect);
 #endif
         }
-        else if (g->numInstances <= MaxLinearInstances)
-        {
-            for (unsigned i = 0; i < g->numInstances && !tv.terminated; ++i)
-                traverseInstance(g->instanceData[i], r, tv);
-        }
         else
         {
+            // (one loop for few and many instances: one copy of the
+            // geometries' traversals)
             unsigned list[InstanceCollector::Batch];
+            const bool linear = g->numInstances <= MaxLinearInstances;
             for (unsigned done = 0;;)
             {
-                InstanceCollector collect;
-                collect.list = list;
-                collect.skip = done;
-                intersect<detail::ClosestHit>(r, g->instances, collect);
-                for (unsigned i = 0; i < collect.count && !tv.terminated; ++i)
-                    traverseInstance(g->instanceData[list[i]], r, tv);
-                if (!collect.more || tv.terminated)
+                unsigned count = g->numInstances;
+                bool more = false;
+                if (!linear)
+                {
+                    InstanceCollector collect;
+                    collect.list = list;
+                    collect.skip = done;
+                    intersect<detail::ClosestHit>(r, g->instances, collect);
+                    count = collect.count;
+                    more = collect.more;
+                }
+                for (unsigned i = 0; i < count && !tv.terminated; ++i)
+                    traverseInstance(g->instanceData[linear ? i : list[i]], r, tv);
+                if (!more || tv.terminated)
                     break;
-                done += collect.count;
+                done += count;
             }
+        }
+
+        // the closest triangle's any-hit program
+        if (tv.pending.inst == nullptr || tv.terminated || !(tv.pending.t <= tv.t))
+            break;
+        {
+            const Instance* inst = tv.pending.inst;
+            const mat4x3 worldToObject = heapLoad(inst->worldToObject);
+            s->objectOrigin = xfmPoint(worldToObject, r.ori);
+            s->objectDir = xfmVector(worldToObject, r.dir);
+            Hit& cand = s->cur;
+            cand.rec = hitRecord(*tv.pendingGroup, tv.pending.geom);
+            cand.inst = inst;
+            cand.primID = tv.pending.prim;
+            cand.geomIndex = tv.pending.geom;
+            cand.hitKind = tv.pendingKind;
+            cand.t = tv.pending.t;
+            cand.u = tv.pendingU;
+            cand.v = tv.pendingV;
+            std::memcpy(&cand.attribs[0], &tv.pendingU, 4);
+            std::memcpy(&cand.attribs[1], &tv.pendingV, 4);
+            s->tmax = tv.t;
+            s->terminated = 0;
+            if (accept<false>())
+            {
+                acceptedByProgram(tv);
+                break;
+            }
+            if (s->terminated) // (ignored, and terminated)
+            {
+                tv.terminated = true;
+                break;
+            }
+        }
+        tv.ignored = tv.pending;
+        tv.pending.inst = nullptr;
         }
 
         // The closest hit, where programs see it (hits programs accepted
@@ -632,7 +704,7 @@ extern "C" unsigned fakeOwlReportIntersection(float hitT, unsigned hitKind, unsi
     unsigned a[8] = { a0, a1, a2, a3, a4, a5, a6, a7 };
     for (unsigned i = 0; i < 8; ++i)
         cand.attribs[i] = i < numAttributes ? a[i] : 0;
-    return accept() ? 1 : 0;
+    return accept<true>() ? 1 : 0;
 }
 
 extern "C" void fakeOwlIgnoreIntersection()
@@ -719,130 +791,11 @@ extern "C" unsigned fakeOwlAttribute(unsigned i) { return i < 8 ? S()->cur.attri
 
 //--- textures -------------------------------------------------------------
 
-namespace
-{
-    // cudaTextureAddressMode
-    enum { AddressWrap = 0, AddressClamp = 1, AddressMirror = 2, AddressBorder = 3 };
-
-    float srgbToLinear(float c)
-    {
-        return c <= 0.04045f ? c / 12.92f : powf((c + 0.055f) / 1.055f, 2.4f);
-    }
-
-    // Texel i of a dimension of n texels; -1: border (black)
-    int texelIndex(int i, int n, unsigned mode, bool normalized)
-    {
-        if (!normalized)
-            mode = AddressClamp;
-        switch (mode)
-        {
-        case AddressWrap:
-            i %= n;
-            return i < 0 ? i + n : i;
-        case AddressMirror:
-        {
-            int p = i % (2 * n);
-            if (p < 0)
-                p += 2 * n;
-            return p < n ? p : 2 * n - 1 - p;
-        }
-        case AddressBorder:
-            return i < 0 || i >= n ? -1 : i;
-        default:
-            return i < 0 ? 0 : i >= n ? n - 1 : i;
-        }
-    }
-
-    vec4 fetch(const TextureDesc& t, int x, int y, int z)
-    {
-        if (x < 0 || y < 0 || z < 0)
-            return vec4(0.f);
-        size_t row = size_t(z) * t.size[1] + size_t(y);
-        const uint8_t* p = t.texels + row * t.rowPitch;
-        switch (t.format)
-        {
-        case TfRGBA8:
-        {
-            const uint8_t* q = p + x * 4;
-            vec4 c(q[0] / 255.f, q[1] / 255.f, q[2] / 255.f, q[3] / 255.f);
-            if (t.srgb)
-                c = vec4(srgbToLinear(c.x), srgbToLinear(c.y), srgbToLinear(c.z), c.w);
-            return c;
-        }
-        case TfR8:
-            return vec4(p[x] / 255.f, 0.f, 0.f, 1.f);
-        case TfR32F:
-            return vec4(((const float*)p)[x], 0.f, 0.f, 1.f);
-        case TfRGBA32F:
-        {
-            const float* q = (const float*)p + x * 4;
-            return vec4(q[0], q[1], q[2], q[3]);
-        }
-        default: // TfFloat
-        {
-            const float* q = (const float*)p + x * t.channels;
-            vec4 c(0.f, 0.f, 0.f, 1.f);
-            for (unsigned i = 0; i < t.channels && i < 4; ++i)
-                c[i] = q[i];
-            return c;
-        }
-        }
-    }
-} // namespace
-
 extern "C" void fakeOwlSampleTexture(uint64_t handle, unsigned dims, float tcx, float tcy, float tcz, float* result)
 {
     (void)dims;
-    vec4 v(0.f);
     const TextureRef* ref = (const TextureRef*)uintptr_t(uint32_t(handle));
-    const TextureDesc* t = ref != nullptr ? ref->accessor : nullptr;
-    if (t != nullptr && t->texels != nullptr)
-    {
-        float tc[3] = { tcx, t->dims >= 2 ? tcy : 0.5f, t->dims >= 3 ? tcz : 0.5f };
-        bool normalized = t->normalized != 0;
-        int i0[3], i1[3];
-        float f[3];
-        for (int d = 0; d < 3; ++d)
-        {
-            int n = int(t->size[d] > 0 ? t->size[d] : 1);
-            float x = normalized ? tc[d] * float(n) : tc[d];
-            if (t->linear && d < int(t->dims))
-            {
-                x -= 0.5f;
-                float fl = floorf(x);
-                f[d] = x - fl;
-                i0[d] = texelIndex(int(fl), n, t->addressMode[d], normalized);
-                i1[d] = texelIndex(int(fl) + 1, n, t->addressMode[d], normalized);
-            }
-            else
-            {
-                f[d] = 0.f;
-                i0[d] = i1[d] = d < int(t->dims) ? texelIndex(int(floorf(x)), n, t->addressMode[d], normalized) : 0;
-            }
-        }
-        if (!t->linear)
-            v = fetch(*t, i0[0], i0[1], i0[2]);
-        else
-        {
-            for (int k = 0; k < 8; ++k)
-            {
-                float w = 1.f;
-                int idx[3];
-                for (int d = 0; d < 3; ++d)
-                {
-                    bool hi = (k >> d) & 1;
-                    w *= hi ? f[d] : 1.f - f[d];
-                    idx[d] = hi ? i1[d] : i0[d];
-                }
-                if (w != 0.f)
-                    v += w * fetch(*t, idx[0], idx[1], idx[2]);
-            }
-        }
-    }
-    result[0] = v.x;
-    result[1] = v.y;
-    result[2] = v.z;
-    result[3] = v.w;
+    fake::sampleTexture(ref != nullptr ? ref->accessor : nullptr, tcx, tcy, tcz, result);
 }
 
 //--- launch parameters ----------------------------------------------------

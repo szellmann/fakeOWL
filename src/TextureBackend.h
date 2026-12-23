@@ -58,19 +58,35 @@ namespace fake
     public:
         virtual ~ArrayStorage() = default;
 
-        // Texel memory that cudaMemcpy2DToArray() copies into
+        // Texel memory that cudaMemcpy2DToArray() and cudaMemcpy3D() copy into
         virtual char* data() = 0;
 
         // Creates an accessor for a texture object with the given
         // sampling state; owned by this storage. Texture objects created
-        // from it are registered as RGBA32F.
+        // from it are registered with the format TexelFormatArray.
         virtual const void* createAccessor(const cudaTextureDesc& desc) = 0;
     };
 
-    // Elements are float1..float4 (numFloatChannels = 1..4); a height
-    // <= 1 makes a 1D array. Returns nullptr if not supported.
+    // Texture::Reference::texelFormat of textures of CUDA arrays
+    enum : int { TexelFormatArray = 1000 };
+
+    // The format's channels all have the same size; height and depth are 0
+    // for arrays that lack these dimensions. Returns nullptr if not supported.
     std::unique_ptr<ArrayStorage> createArrayStorage(
-            unsigned numFloatChannels,
-            size_t   width,
-            size_t   height);
+            const cudaChannelFormatDesc& format,
+            size_t                       width,
+            size_t                       height,
+            size_t                       depth);
+
+    // Implementation of createArrayStorage() for backends that sample with
+    // TextureSampler.h: accessors are TextureDescs
+    std::unique_ptr<ArrayStorage> createSampledArrayStorage(
+            const cudaChannelFormatDesc& format,
+            size_t                       width,
+            size_t                       height,
+            size_t                       depth);
+
+    // CPU backends: samples a texture of a CUDA array; false if the texture
+    // is another one
+    bool sampleArrayTexture(float4& result, cudaTextureObject_t obj, float tcx, float tcy, float tcz);
 } // fake

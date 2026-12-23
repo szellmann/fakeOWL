@@ -115,6 +115,12 @@ namespace fake
         }
     }
 
+    void InstanceGroup::setTransforms(const float* trans, OWLMatrixFormat matrixFormat)
+    {
+        for (std::size_t i = 0; i < instances.size(); ++i)
+            setTransform(i, trans + i * 12, matrixFormat);
+    }
+
     void InstanceGroup::buildAccel()
     {
         instanceBVHs.resize(instances.size());

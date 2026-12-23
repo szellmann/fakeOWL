@@ -326,14 +326,15 @@ namespace visionaray
                 child->instID = asInstanceGroup.instIDs[i];
 
                 // Compute absolute transforms
-                mat3 w2o3(worldToObjectTransform.col0,
-                          worldToObjectTransform.col1,
-                          worldToObjectTransform.col2);
+                mat3 parent(objectToWorldTransform.col0,
+                            objectToWorldTransform.col1,
+                            objectToWorldTransform.col2);
                 mat4x3 m = asInstanceGroup.transforms[i];
-                mat3 m3(m.col0, m.col1, m.col2);
-                w2o3 = w2o3 * m3;
-                mat4x3 w2o = { w2o3, worldToObjectTransform.col3 + m.col3 };
-                mat4x3 o2w = { inverse(w2o3), -w2o.col3 };
+                mat3 o2w3 = parent * mat3(m.col0, m.col1, m.col2);
+                vec3 t = parent * m.col3 + objectToWorldTransform.col3;
+                mat3 w2o3 = inverse(o2w3);
+                mat4x3 o2w = { o2w3, t };
+                mat4x3 w2o = { w2o3, -(w2o3 * t) };
                 child->objectToWorldTransform = o2w;
                 child->worldToObjectTransform = w2o;
 

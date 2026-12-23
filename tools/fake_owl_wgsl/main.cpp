@@ -160,7 +160,51 @@ namespace
         std::string name;
         bool imported = false;
         std::string importName;
+        // why it cannot be converted (only an error if the GPU runs it:
+        // modules of .cu files hold host code, too)
+        std::string error;
+        bool live = false; // called from an entry point (see markLive)
     };
+
+    // A program of a kind (see programKinds), by its name
+    struct Program
+    {
+        size_t kind;
+        std::string name;
+        uint32_t func;
+        // a bounds program that only is there inlined into the kernel OWL
+        // makes of it (func): run as the thread of its primitive
+        bool ofKernel = false;
+    };
+
+    // A kernel's entry point (fake::KernelEntry, see fake/cuda.h)
+    struct Kernel
+    {
+        uint32_t func;
+        std::string demangled;
+        bool atomics = false; // needs the heap's words to be atomic
+    };
+
+    struct ProgramKind
+    {
+        const char* kind;
+        const char* prefix;
+    };
+
+    // Kinds of programs, dispatched by imp_fakeOwlCall<Kind>(id, args)
+    const std::vector<ProgramKind>& programKinds()
+    {
+        static const std::vector<ProgramKind> kinds = {
+            { "RayGen", "__raygen__" },
+            { "ClosestHit", "__closesthit__" },
+            { "AnyHit", "__anyhit__" },
+            { "UserAnyHit", "__anyhit__" }, // (called by intersection programs)
+            { "Intersection", "__intersection__" },
+            { "Miss", "__miss__" },
+            { "Bounds", "__boundsFunc__" },
+        };
+        return kinds;
+    }
 
     struct Global
     {
@@ -185,11 +229,18 @@ namespace
         std::vector<DataSegment> data;
         std::map<std::string, uint32_t> funcExports;
         std::map<std::string, uint32_t> globalExports;
+        std::vector<Program> programs; // by kind, then name
+        std::vector<Kernel> kernels;   // (modules of kernels have no programs)
         uint32_t numImportedFuncs = 0;
     };
 
+    // (what it cannot convert: f.error, and no code)
     void readCode(Reader& r, Func& f)
     {
+        auto fail = [&f](const std::string& msg) {
+            f.error = msg;
+            f.code.clear();
+        };
         uint64_t numGroups = r.uleb();
         for (uint64_t g = 0; g < numGroups; ++g)
         {
@@ -233,7 +284,7 @@ namespace
                 break;
             }
             case 0x10: in.imm = int64_t(r.uleb()); break;
-            case 0x11: fail("indirect calls are not supported (function pointers or virtual functions in device code)");
+            case 0x11: return fail("indirect calls are not supported (function pointers or virtual functions in device code)");
             case 0x1c:
             {
                 uint64_t n = r.uleb();
@@ -257,7 +308,7 @@ namespace
                     break;
                 if (sub == 10) { r.byte(); r.byte(); break; }
                 if (sub == 11) { r.byte(); break; }
-                fail("unsupported 0xfc instruction " + std::to_string(sub));
+                return fail("unsupported 0xfc instruction " + std::to_string(sub));
             }
             default:
                 if (op >= 0x28 && op <= 0x3e) // loads, stores: memarg
@@ -265,16 +316,16 @@ namespace
                     in.align = uint32_t(r.uleb());
                     in.imm = int64_t(r.uleb());
                     if (in.align & 0x40)
-                        fail("multiple memories are not supported");
+                        return fail("multiple memories are not supported");
                 }
                 else if (op == 0xfd)
-                    fail("SIMD instructions are not supported (compile without -msimd128)");
+                    return fail("SIMD instructions are not supported (compile without -msimd128)");
                 else if (op == 0xfe)
-                    fail("atomics are not supported yet");
+                    return fail("atomics are not supported yet");
                 else if (op == 0x06 || op == 0x07 || op == 0x08 || op == 0x09 || op == 0x18 || op == 0x19)
-                    fail("exceptions are not supported (compile with -fno-exceptions)");
+                    return fail("exceptions are not supported (compile with -fno-exceptions)");
                 else if (op > 0xc4 && op != 0xfc)
-                    fail("unsupported instruction " + hex(op));
+                    return fail("unsupported instruction " + hex(op));
                 break;
             }
             f.code.push_back(in);
@@ -470,6 +521,84 @@ namespace
         return m;
     }
 
+    std::string demangle(const std::string& name)
+    {
+        int status = 0;
+        char* d = abi::__cxa_demangle(name.c_str(), nullptr, nullptr, &status);
+        std::string s(d != nullptr ? d : name.c_str());
+        std::free(d);
+        return s;
+    }
+
+    // Finds the module's programs and kernels, and the functions they call:
+    // others are not converted
+    void markLive(Module& m)
+    {
+        for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
+            // (wasm-ld demangles names)
+            if (m.funcs[i].name.find("18fakeOwlKernelEntry") != std::string::npos
+                || m.funcs[i].name.find("::fakeOwlKernelEntry(") != std::string::npos)
+                m.kernels.push_back({ uint32_t(i), demangle(m.funcs[i].name) });
+
+        for (size_t k = 0; k < programKinds().size() && m.kernels.empty(); ++k)
+        {
+            const std::string prefix = programKinds()[k].prefix;
+            std::map<std::string, Program> found;
+            for (auto& [name, idx] : m.funcExports)
+                if (name.rfind(prefix, 0) == 0)
+                    found[name] = { k, name, idx };
+            if (prefix == "__boundsFunc__")
+            {
+                // OWL's bounds programs are C++ functions (in the program's
+                // namespace, if any), and may be inlined into their kernels
+                const std::string kernel = "__boundsFuncKernel__";
+                for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
+                {
+                    std::string d = m.funcs[i].name;
+                    if (d.rfind("_Z", 0) == 0)
+                        d = demangle(d);
+                    d = d.substr(0, d.find('('));
+                    size_t p = d.rfind("::");
+                    if (p != std::string::npos)
+                        d = d.substr(p + 2);
+                    if (d.rfind(prefix, 0) == 0)
+                        found[d] = { k, d, uint32_t(i) };
+                    else if (d.rfind(kernel, 0) == 0)
+                        found.emplace(prefix + d.substr(kernel.size()),
+                                      Program{ k, prefix + d.substr(kernel.size()), uint32_t(i), true });
+                }
+            }
+            for (auto& [name, prog] : found)
+                m.programs.push_back(prog);
+        }
+
+        std::vector<uint32_t> todo;
+        for (const Kernel& k : m.kernels)
+            todo.push_back(k.func);
+        for (const Program& p : m.programs)
+            todo.push_back(p.func);
+        if (m.kernels.empty())
+            for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
+                if (m.funcs[i].name.rfind("fakeOwlDevice", 0) == 0)
+                    todo.push_back(uint32_t(i));
+        while (!todo.empty())
+        {
+            Func& f = m.funcs[todo.back()];
+            todo.pop_back();
+            if (f.live)
+                continue;
+            f.live = true;
+            if (!f.error.empty())
+                fail(f.error + ", in " + demangle(f.name));
+            for (const Instr& in : f.code)
+                if (in.op == 0x10)
+                    todo.push_back(uint32_t(in.imm));
+        }
+        for (Func& f : m.funcs)
+            if (!f.live)
+                f.code.clear();
+    }
+
     // ------------------------------------------------------------------
     // Writing WGSL
     // ------------------------------------------------------------------
@@ -624,6 +753,22 @@ namespace
                 if (name.rfind("fakeOwlDevice", 0) == 0)
                     for (size_t p = 0; p < m.types[m.funcs[idx].type].params.size(); ++p)
                         locals[idx][p] = N;
+            // (kernels' arguments are in the heap)
+            for (const Kernel& k : m.kernels)
+                locals[k.func][0] = H;
+            // Modules with programs that others' traces call: their payloads
+            // are pointers into the heap or the stack, where the callers
+            // may have stored either
+            bool rayGen = false;
+            for (const Program& p : m.programs)
+                rayGen = rayGen || programKinds()[p.kind].kind == std::string("RayGen");
+            if (!m.programs.empty() && !rayGen)
+            {
+                for (size_t i = m.numImportedFuncs; i < n; ++i)
+                    if (m.funcs[i].name == "fakeOwlPayload" && !results[i].empty())
+                        results[i][0] = H | S | N;
+                memS = H | S | N;
+            }
             for (const Global& g : m.globals)
                 globals.push_back(g.name == "__stack_pointer" ? uint8_t(S) : classOf(uint64_t(g.ival)));
             for (int iter = 0; ok; ++iter)
@@ -814,6 +959,8 @@ namespace
         void pass(size_t fi)
         {
             const Func& f = m.funcs[fi];
+            if (!f.live)
+                return;
             const FuncType& ft = m.types[f.type];
             std::vector<V> st;
             std::vector<Ctl> ctls;
@@ -940,30 +1087,34 @@ namespace
                                 store(V{ args[0].c }, 0, 4, N);
                             r = args[0].c;
                         }
+                        else if (nm.rfind("fakeOwlAtomic", 0) == 0)
+                        {
+                            r = load(args[0], 0, 4);
+                            store(args[0], 0, 4, args.back().c);
+                        }
                         else if (nm.rfind("fakeOwlCall", 0) == 0)
                         {
                             // program dispatch (by id, the first argument):
                             // the programs of the kind get the others
-                            std::string prefix;
-                            for (const auto& [kind, pre] : std::initializer_list<std::pair<const char*, const char*>>{
-                                     { "RayGen", "__raygen__" }, { "ClosestHit", "__closesthit__" },
-                                     { "AnyHit", "__anyhit__" }, { "Intersection", "__intersection__" },
-                                     { "Miss", "__miss__" }, { "Bounds", "__boundsFunc__" } })
-                                if (nm == std::string("fakeOwlCall") + kind)
-                                    prefix = pre;
-                            if (prefix.empty())
+                            size_t kind = 0;
+                            while (kind < programKinds().size()
+                                   && nm != std::string("fakeOwlCall") + programKinds()[kind].kind)
+                                ++kind;
+                            if (kind == programKinds().size())
                             {
                                 ok = false;
                                 break;
                             }
-                            for (auto& [ename, idx] : m.funcExports)
-                                if (ename.rfind(prefix, 0) == 0)
-                                    for (size_t a = 1; a < args.size() && a - 1 < m.types[m.funcs[idx].type].params.size(); ++a)
-                                        setLocal(idx, a - 1, V{ args[a].c });
+                            for (const Program& p : m.programs)
+                                if (p.kind == kind)
+                                    for (size_t a = 1; a < args.size() && a - 1 < m.types[m.funcs[p.func].type].params.size(); ++a)
+                                        setLocal(p.func, a - 1, V{ args[a].c });
                             r = N;
                         }
                         else if (nm.rfind("fakeOwl", 0) == 0 && nm != "fakeOwlLaunchIndex"
-                                 && nm != "fakeOwlLaunchDims" && nm != "fakeOwlClock")
+                                 && nm != "fakeOwlLaunchDims" && nm != "fakeOwlClock"
+                                 && nm != "fakeOwlThreadIdx" && nm != "fakeOwlBlockIdx"
+                                 && nm != "fakeOwlBlockDim" && nm != "fakeOwlGridDim")
                         {
                             ok = false; // (a runtime function it does not know)
                             break;
@@ -1645,26 +1796,6 @@ namespace
         std::ostringstream out;
         std::vector<std::string> funcNames;
 
-        // Kinds of programs, dispatched by imp_fakeOwlCall<Kind>(id, args)
-        struct ProgramKind
-        {
-            const char* kind;
-            const char* prefix;
-        };
-
-        static const std::vector<ProgramKind>& programKinds()
-        {
-            static const std::vector<ProgramKind> kinds = {
-                { "RayGen", "__raygen__" },
-                { "ClosestHit", "__closesthit__" },
-                { "AnyHit", "__anyhit__" },
-                { "Intersection", "__intersection__" },
-                { "Miss", "__miss__" },
-                { "Bounds", "__boundsFunc__" },
-            };
-            return kinds;
-        }
-
         // Traces from programs that run in a trace (closest hit, miss) make
         // the call graph recursive, which WGSL forbids: the functions on
         // such cycles get a copy per level of nested traces, up to
@@ -1691,9 +1822,15 @@ namespace
         // wasm instructions with all functions inlined, those that make
         // it smallest, chosen greedily until it is within the budget, and
         // (as only the machine can call into it) all functions that call
-        // them
+        // them.
+        // Jumps through the machine are slow (10x, for volumes sampled
+        // in the loop that steps through their cells): in modules without
+        // ray generation, functions called in loops are only outlined
+        // if the kernel would else be bigger than hotBudgets budgets
         int outlineBudget = 40000;
+        enum { hotBudgets = 15 };
         std::vector<bool> outlined;       // by call graph node
+        std::vector<bool> machineEntry;   // functions called from outside of it
         std::vector<uint32_t> entryLabel; // by call graph node, if outlined
         uint32_t nextLabel = 0;
         std::set<std::string> machineDeclared;
@@ -1762,10 +1899,8 @@ namespace
                     else if (!m.funcs[callee].imported)
                         g[i].push_back(callee);
                 }
-            for (size_t k = 0; k < programKinds().size(); ++k)
-                for (auto& [name, idx] : m.funcExports)
-                    if (name.rfind(programKinds()[k].prefix, 0) == 0)
-                        g[dispatchNode(k)].push_back(idx);
+            for (const Program& p : m.programs)
+                g[dispatchNode(p.kind)].push_back(p.func);
             return g;
         }
 
@@ -1843,56 +1978,93 @@ namespace
             size_t n = m.funcs.size() + programKinds().size();
             outlined.assign(n, false);
             entryLabel.assign(n, 0);
-            uint32_t root = ~0u;
-            for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
+            // The functions called from outside: ray generation; in modules
+            // without (of programs that other modules' traces call), the
+            // programs, and in modules of kernels these
+            machineEntry.assign(m.funcs.size(), false);
+            std::vector<size_t> roots;
+            bool rayGen = false;
+            for (const Program& p : m.programs)
+                rayGen = rayGen || programKinds()[p.kind].kind == std::string("RayGen");
+            for (size_t i = m.numImportedFuncs; i < m.funcs.size() && rayGen; ++i)
                 if (m.funcs[i].name == "fakeOwlDeviceRayGen")
-                    root = uint32_t(i);
+                    roots.push_back(i);
+            if (!rayGen)
+            {
+                for (const Program& p : m.programs)
+                    if (std::find(roots.begin(), roots.end(), p.func) == roots.end())
+                        roots.push_back(p.func);
+                for (const Kernel& k : m.kernels)
+                    roots.push_back(k.func);
+            }
+            for (size_t r : roots)
+                machineEntry[r] = true;
+            for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
+                if (m.funcs[i].name.rfind("fakeOwlDevice", 0) == 0)
+                    machineEntry[i] = true;
+            auto isRoot = [&](size_t v) { return std::find(roots.begin(), roots.end(), v) != roots.end(); };
             // Functions marked to be outlined (__noinline__ in device code,
             // see fake/cuda.h); none: what the budget asks for
             std::vector<size_t> marked;
             for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
                 if (m.funcs[i].name.find("fakeOwlOutline") != std::string::npos)
                     marked.push_back(i);
-            if (root == ~0u || (outlineBudget <= 0 && marked.empty()))
+            if (roots.empty() || (outlineBudget <= 0 && marked.empty()))
                 return;
 
             // calls (and how many) of each node; without the traces of
             // functions on cycles, which makes the graph acyclic
             std::vector<std::map<size_t, int>> calls(n);
             std::vector<uint64_t> own(n, 0);
+            std::vector<std::set<size_t>> callsInLoops(n);
             for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
             {
                 own[i] = m.funcs[i].code.size();
+                std::vector<bool> inLoop; // (of the open constructs)
                 for (const Instr& in : m.funcs[i].code)
                 {
+                    if (in.op == 0x02 || in.op == 0x03 || in.op == 0x04) // block, loop, if
+                        inLoop.push_back(in.op == 0x03 || (!inLoop.empty() && inLoop.back()));
+                    else if (in.op == 0x0b && !inLoop.empty()) // end
+                        inLoop.pop_back();
                     if (in.op != 0x10)
                         continue;
                     uint32_t callee = uint32_t(in.imm);
                     if (callee == traceFunc && recursive[i])
                         continue;
                     int k = dispatchKind(callee);
-                    if (k >= 0)
-                        ++calls[i][dispatchNode(size_t(k))];
-                    else if (!m.funcs[callee].imported)
-                        ++calls[i][callee];
+                    if (k < 0 && m.funcs[callee].imported)
+                        continue;
+                    size_t node = k >= 0 ? dispatchNode(size_t(k)) : callee;
+                    ++calls[i][node];
+                    if (!inLoop.empty() && inLoop.back())
+                        callsInLoops[i].insert(node);
                 }
             }
-            for (size_t k = 0; k < programKinds().size(); ++k)
-                for (auto& [name, idx] : m.funcExports)
-                    if (name.rfind(programKinds()[k].prefix, 0) == 0)
-                    {
-                        ++calls[dispatchNode(k)][idx];
-                        ++own[dispatchNode(k)];
-                    }
+            for (const Program& p : m.programs)
+                if (rayGen)
+                {
+                    ++calls[dispatchNode(p.kind)][p.func];
+                    ++own[dispatchNode(p.kind)];
+                }
 
             // callers first, and sizes inlined
             std::vector<size_t> order;
             std::vector<int> state(n, 0);
             std::vector<std::pair<size_t, std::map<size_t, int>::const_iterator>> work;
-            work.push_back({ root, calls[root].begin() });
-            state[root] = 1;
-            while (!work.empty())
+            size_t nextRoot = 0;
+            while (!work.empty() || nextRoot < roots.size())
             {
+                if (work.empty())
+                {
+                    size_t r = roots[nextRoot++];
+                    if (state[r] == 0)
+                    {
+                        state[r] = 1;
+                        work.push_back({ r, calls[r].begin() });
+                    }
+                    continue;
+                }
                 auto& [v, it] = work.back();
                 if (it != calls[v].end())
                 {
@@ -1916,26 +2088,38 @@ namespace
             }
             std::reverse(order.begin(), order.end());
 
+            // called in loops, or by functions that are
+            std::vector<bool> hot(n, false);
+            for (size_t v : order)
+                for (auto& [c, cnt] : calls[v])
+                    if (hot[v] || callsInLoops[v].count(c) != 0)
+                        hot[c] = true;
+
             // The kernel's size: the code of the root and of each outlined
-            // node, with the calls of the others inlined
+            // node, with the calls of the others inlined. (Without ray
+            // generation, of the biggest root: a launch has the programs it
+            // uses, often one of several for as many data types, and
+            // kernels are compiled one by one)
             std::vector<size_t> calleesFirst(order.rbegin(), order.rend());
             auto kernelSize = [&](const std::vector<bool>& out) {
                 std::vector<double> inl(n, 0.0);
-                double total = 0.0;
+                double total = 0.0, biggestRoot = 0.0;
                 for (size_t v : calleesFirst)
                 {
                     inl[v] = double(own[v]);
                     for (auto& [c, cnt] : calls[v])
                         inl[v] += cnt * (out[c] ? 4.0 : inl[c]);
-                    if (out[v] || v == root)
+                    if (out[v] || (rayGen && isRoot(v)))
                         total += inl[v];
+                    else if (isRoot(v))
+                        biggestRoot = std::max(biggestRoot, inl[v]);
                 }
-                return total;
+                return total + biggestRoot;
             };
             // a set of outlined nodes with another, and its callers (only
             // the machine can call into it)
             std::vector<std::vector<size_t>> g = callGraph(true), callers(n);
-            for (size_t v = 0; v < n; ++v)
+            for (size_t v = 0; v < (rayGen ? n : m.funcs.size()); ++v)
                 for (size_t c : g[v])
                     callers[c].push_back(v);
             auto with = [&](std::vector<bool> out, size_t f) {
@@ -1969,26 +2153,39 @@ namespace
                           << " marked functions (" << total << " with their callers)\n";
                 size = outlineBudget; // (no more)
             }
+            // (functions called in loops last, see hotBudgets)
+            bool allowHot = rayGen;
             while (!marked.empty() ? false : size > outlineBudget)
             {
                 std::vector<bool> best;
+                size_t bestFunc = 0;
                 double bestSize = size * 0.99;
                 for (size_t f : order)
                 {
-                    if (f == root || outlined[f] || full[f] < 64.0)
+                    if (isRoot(f) || outlined[f] || full[f] < 64.0 || (hot[f] && !allowHot))
                         continue;
                     std::vector<bool> trial = with(outlined, f);
                     double s = kernelSize(trial);
                     if (s < bestSize)
                     {
                         bestSize = s;
+                        bestFunc = f;
                         best = std::move(trial);
                     }
                 }
                 if (best.empty())
-                    break;
+                {
+                    if (allowHot || size <= double(outlineBudget) * hotBudgets)
+                        break;
+                    allowHot = true;
+                    continue;
+                }
+                if (std::getenv("FAKE_OWL_OUTLINE_VERBOSE"))
+                    std::cerr << "fake_owl_wgsl: outlining " << unitName(bestFunc) << (hot[bestFunc] ? " (called in a loop)" : "")
+                              << ": " << size << " -> " << bestSize << " instructions\n";
                 outlined = std::move(best);
                 size = bestSize;
+                allowHot = rayGen || (allowHot && size > double(outlineBudget) * hotBudgets);
             }
 
             bool any = false;
@@ -2957,7 +3154,6 @@ namespace
         void writeMachineDispatch(size_t k)
         {
             size_t node = dispatchNode(k);
-            const ProgramKind& pk = programKinds()[k];
             std::string dp = unitName(node) + "_";
             declare(dp + "l0", I32);
             declare(dp + "ra", I32);
@@ -2965,10 +3161,12 @@ namespace
             std::ostringstream& o = machineCases;
             o << "      // " << unitName(node) << "\n      case " << entryLabel[node] << "u: {\n        switch " << dp
               << "l0 {\n";
-            for (auto& [pname, idx] : m.funcExports)
+            for (const Program& p : m.programs)
             {
-                if (pname.rfind(pk.prefix, 0) != 0)
+                if (p.kind != k)
                     continue;
+                const std::string& pname = p.name;
+                uint32_t idx = p.func;
                 const FuncType& t = m.types[m.funcs[idx].type];
                 o << "          case " << hex(programId(pname)) << "u: { // " << pname << "\n";
                 std::string args;
@@ -3005,7 +3203,7 @@ namespace
             std::ostringstream prologue, wrappers;
             for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
             {
-                if (!outlined[i] || m.funcs[i].name.rfind("fakeOwlDevice", 0) != 0)
+                if (!outlined[i] || !machineEntry[i])
                     continue;
                 const FuncType& t = m.types[m.funcs[i].type];
                 if (!t.results.empty() || t.params.size() > 4)
@@ -3223,26 +3421,27 @@ namespace
             }
             case 0x0e:
             {
+                // (each branch jumps: tests one after another, not nested,
+                // as WGSL limits the nesting)
                 std::string idx = pop(s);
-                for (size_t i = 0; i + 1 < in.table.size(); ++i)
+                std::vector<uint32_t> depths; // in order of appearance
+                for (uint32_t d : in.table)
+                    if (d != in.table.back() && std::find(depths.begin(), depths.end(), d) == depths.end())
+                        depths.push_back(d);
+                for (uint32_t d : depths)
                 {
-                    line(s, std::string(i ? "} else " : "") + "if (" + idx + " == " + std::to_string(i) + "u) {");
+                    std::string cond;
+                    for (size_t i = 0; i + 1 < in.table.size(); ++i)
+                        if (in.table[i] == d)
+                            cond += (cond.empty() ? "" : " || ") + idx + " == " + std::to_string(i) + "u";
+                    line(s, "if (" + cond + ") {");
                     ++s.indent;
-                    branch(s, in.table[i]);
-                    --s.indent;
-                }
-                if (in.table.size() > 1)
-                {
-                    line(s, "} else {");
-                    ++s.indent;
-                }
-                branch(s, in.table.back());
-                if (in.table.size() > 1)
-                {
+                    branch(s, d);
                     --s.indent;
                     line(s, "}");
                 }
-                s.jumped = true; // (every branch of the if jumped)
+                branch(s, in.table.back());
+                s.jumped = true;
                 s.dead = true;
                 return;
             }
@@ -3489,10 +3688,10 @@ namespace
                 bool rec = recursive[dispatchNode(k)];
                 // the programs' signature (bounds programs have arguments)
                 const FuncType* type = nullptr;
-                for (auto& [name, idx] : m.funcExports)
-                    if (name.rfind(pk.prefix, 0) == 0)
+                for (const Program& p : m.programs)
+                    if (p.kind == k)
                     {
-                        type = &m.types[m.funcs[idx].type];
+                        type = &m.types[m.funcs[p.func].type];
                         break;
                     }
                 size_t numParams = type != nullptr ? type->params.size() : (std::string(pk.kind) == "Bounds" ? 3 : 0);
@@ -3508,15 +3707,17 @@ namespace
                         args += (i ? ", a" : "a") + std::to_string(i);
                     }
                     out << "fn " << name << "(id: u32" << params << ")\n{\n  switch id {\n";
-                    for (auto& [pname, idx] : m.funcExports)
+                    for (const Program& p : m.programs)
                     {
-                        if (pname.rfind(pk.prefix, 0) != 0)
+                        if (p.kind != k)
                             continue;
-                        if (m.types[m.funcs[idx].type].params.size() != numParams)
-                            fail("program " + pname + " has an unexpected signature");
-                        std::string callee = rec && recursive[idx] ? nameAt(idx, lvl) : funcNames[idx];
-                        out << "    case " << hex(programId(pname)) << "u: { " << callee << "(" << args << "); } // "
-                            << pname << '\n';
+                        if (m.types[m.funcs[p.func].type].params.size() != numParams || (p.ofKernel && numParams != 3))
+                            fail("program " + p.name + " has an unexpected signature");
+                        std::string callee = rec && recursive[p.func] ? nameAt(p.func, lvl) : funcNames[p.func];
+                        // (kernels: of data, all boxes, and how many)
+                        out << "    case " << hex(programId(p.name)) << "u: { "
+                            << (p.ofKernel ? "startBoundsThread(a2); " : "") << callee << "("
+                            << (p.ofKernel ? "a0, a1 - a2 * 24u, a2 + 1u" : args) << "); } // " << p.name << '\n';
                     }
                     out << "    default: {}\n  }\n}\n\n";
                 }
@@ -3599,6 +3800,8 @@ namespace
             std::vector<int64_t> frame(n, 0);
             for (size_t i = m.numImportedFuncs; i < n; ++i)
             {
+                if (!m.funcs[i].live)
+                    continue;
                 frame[i] = frameSize(uint32_t(i));
                 if (frame[i] < 0)
                 {
@@ -3650,9 +3853,13 @@ namespace
                 state[f] = 2;
             };
             out << "//@stack-trace-depth " << maxTraceDepth << '\n';
+            if (!m.kernels.empty())
+                out << "//@stack-state 16\n"; // (kernels do not trace: no State)
             for (size_t i = m.numImportedFuncs; i < n; ++i)
             {
-                const std::string& nm = m.funcs[i].name;
+                if (!m.funcs[i].live)
+                    continue;
+                std::string nm = m.funcs[i].name;
                 if (nm == "fakeOwlDeviceStateBytes")
                 {
                     for (const Instr& in : m.funcs[i].code)
@@ -3664,33 +3871,132 @@ namespace
                     continue;
                 }
                 std::string entry;
+                std::vector<std::string> entries;
                 if (nm == "fakeOwlDeviceRayGen" || nm == "fakeOwlDeviceBounds")
                     entry = "root";
                 else if (uint32_t(i) == traceFunc)
                     entry = "Trace";
-                else
-                    for (const ProgramKind& pk : programKinds())
-                        if (nm.rfind(pk.prefix, 0) == 0)
-                            entry = pk.kind;
+                for (const Program& p : m.programs)
+                    if (p.func == i)
+                    {
+                        entry = programKinds()[p.kind].kind;
+                        entries.push_back(entry);
+                        nm = p.name;
+                    }
+                for (size_t k = 0; k < m.kernels.size(); ++k)
+                    if (m.kernels[k].func == i)
+                    {
+                        entry = "root";
+                        nm = "fakeOwlKernel" + std::to_string(k);
+                    }
                 if (entry.empty())
                     continue;
                 visit(uint32_t(i));
-                out << "//@stack " << entry << ' ' << nm << ' ' << use[i].own;
-                for (auto& [kd, d] : use[i].calls)
-                    out << ' ' << kd << ':' << d;
-                out << '\n';
+                if (entries.empty())
+                    entries.push_back(entry);
+                for (const std::string& e : entries)
+                {
+                    out << "//@stack " << e << ' ' << nm << ' ' << use[i].own;
+                    for (auto& [kd, d] : use[i].calls)
+                        out << ' ' << kd << ':' << d;
+                    out << '\n';
+                }
             }
         }
 
-        std::string write(const std::string& runtime)
+        // Whether the code run from function f changes words of the heap that
+        // other threads may change at the same time: with atomics, or as it
+        // stores parts of a word (e.g. arrays of 16 bit values, one per
+        // thread), which reads the word and stores it back
+        bool needsAtomics(uint32_t f, bool partsOfWords) const
         {
+            std::vector<bool> seen(m.funcs.size(), false);
+            std::vector<uint32_t> todo{ f };
+            while (!todo.empty())
+            {
+                uint32_t v = todo.back();
+                todo.pop_back();
+                if (seen[v])
+                    continue;
+                seen[v] = true;
+                if (m.funcs[v].importName.rfind("fakeOwlAtomic", 0) == 0)
+                    return true;
+                for (size_t i = 0; i < m.funcs[v].code.size(); ++i)
+                {
+                    const Instr& in = m.funcs[v].code[i];
+                    if (in.op == 0x10)
+                        todo.push_back(uint32_t(in.imm));
+                    bool part = (in.op >= 0x3a && in.op <= 0x3d) || (in.op >= 0x36 && in.op <= 0x3e && in.align < 2);
+                    if (!part || !partsOfWords)
+                        continue;
+                    uint8_t c = spaces.site(v, i);
+                    if (c == 0 || (Spaces::spacesOf(c) & Spaces::H))
+                        return true;
+                }
+            }
+            return false;
+        }
+
+        // The runtime's part between the markers <name>-begin and <name>-end
+        static void removePart(std::string& text, const std::string& name)
+        {
+            size_t b = text.find("//@" + name + "-begin"), e = text.find("//@" + name + "-end");
+            if (b == std::string::npos || e == std::string::npos)
+                fail("the runtime has no " + name + " part");
+            text.erase(b, e - b);
+        }
+
+        // Imports the runtime does not have (output, exceptions): they do
+        // nothing
+        void writeStubs(const std::string& runtime)
+        {
+            static const char* silent[] = { "printf", "puts", "putchar", "vprintf", "iprintf", "fprintf", "fwrite",
+                                            "fputc", "fputs", "fflush", "abort", "exit", "__assert_fail", "free" };
+            for (size_t i = 0; i < m.numImportedFuncs; ++i)
+            {
+                const Func& f = m.funcs[i];
+                if (!f.live || dispatchKind(uint32_t(i)) >= 0 || runtime.find("fn " + funcNames[i] + "(") != std::string::npos)
+                    continue;
+                if (f.importName.rfind("fakeOwlAtomic64", 0) == 0)
+                    fail("64 bit atomics are not supported (WGSL has none)");
+                bool known = f.importName.rfind("__cxa_", 0) == 0;
+                for (const char* n : silent)
+                    known = known || f.importName == n;
+                if (!known)
+                    std::cerr << "fake_owl_wgsl: warning: device code calls " << demangle(f.importName)
+                              << ", which does nothing on the GPU\n";
+                const FuncType& t = m.types[f.type];
+                out << "fn " << funcNames[i] << "(";
+                for (size_t p = 0; p < t.params.size(); ++p)
+                    out << (p ? ", p" : "p") << p << ": " << wgslType(t.params[p]);
+                out << ")";
+                if (!t.results.empty())
+                    out << " -> " << wgslType(t.results[0]) << " { return " << zero(t.results[0]) << "; }\n";
+                else
+                    out << " {}\n";
+            }
+            out << '\n';
+        }
+
+        // Kernels' entry points (one is launched at a time)
+        void writeKernels()
+        {
+            for (size_t k = 0; k < m.kernels.size(); ++k)
+                out << "// " << m.kernels[k].demangled << "\n@compute @workgroup_size(64, 1, 1)\nfn fakeOwlKernel" << k
+                    << "(@builtin(workgroup_id) wg: vec3u, @builtin(local_invocation_index) li: u32)\n{\n"
+                    << "    if (startKernelThread(wg, li)) { " << funcNames[m.kernels[k].func] << "(U.launch); }\n}\n\n";
+        }
+
+        std::string write(std::string runtime)
+        {
+            removePart(runtime, m.kernels.empty() ? "kernels" : "rays");
             out << "// Generated by fake_owl_wgsl: the WebGPU backend's runtime, then the module's functions\n\n";
             out << runtime << "\n\n// ---- module ----\n\n";
             writeGlobals();
+            writeStubs(runtime);
             for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
             {
-                const std::string& n = m.funcs[i].name;
-                if (n == "__wasm_call_ctors" || n == "__wasm_apply_data_relocs")
+                if (!m.funcs[i].live)
                     continue;
                 for (level = 0; level < (recursive[i] ? maxTraceDepth : 1); ++level)
                     writeFunction(i);
@@ -3698,14 +4004,40 @@ namespace
             }
             if (nextLabel > 0)
                 writeMachine();
+            writeKernels();
             // (a pipeline with programs of several modules gets dispatch
             // functions over all of theirs instead, see WebGPULibrary.js)
             out << "//@dispatch-begin\n";
-            writeDispatch();
+            if (m.kernels.empty())
+                writeDispatch();
             out << "//@dispatch-end\n";
+            // (see fakeOwlAtomicHeap in WebGPULibrary.js)
+            for (size_t k = 0; k < m.kernels.size(); ++k)
+                if (needsAtomics(m.kernels[k].func, true))
+                    out << "//@atomic-heap fakeOwlKernel" << k << '\n';
+            for (const Program& p : m.programs)
+                if (needsAtomics(p.func, false))
+                    out << "//@atomic-heap " << p.name << '\n';
             writeStackUse();
             writeData();
             return out.str();
+        }
+
+        // A C file with the kernels' FakeOwlKernelModule (fake/cuda.h)
+        std::string embedKernels(const std::string& symbol, const std::string& text) const
+        {
+            std::ostringstream c;
+            c << "#include <stddef.h>\n\ntypedef struct { const char* demangled; const char* symbol; } FakeOwlKernelName;\n"
+                 "typedef struct { const char* code; const FakeOwlKernelName* kernels; int numKernels; } FakeOwlKernelModule;\n\n"
+                 "static const char code[] = {\n";
+            for (size_t i = 0; i < text.size(); ++i)
+                c << int((signed char)text[i]) << (i % 24 == 23 ? ",\n" : ",");
+            c << "0\n};\n\nstatic const FakeOwlKernelName kernels[] = {\n";
+            for (size_t k = 0; k < m.kernels.size(); ++k)
+                c << "    { \"" << m.kernels[k].demangled << "\", \"fakeOwlKernel" << k << "\" },\n";
+            c << "    { NULL, NULL }\n};\n\nconst FakeOwlKernelModule " << symbol << " = { code, kernels, "
+              << m.kernels.size() << " };\n";
+            return c.str();
         }
     };
 
@@ -3736,6 +4068,7 @@ namespace
 int main(int argc, char** argv)
 {
     std::string input, runtime, output, embedFile, embedName;
+    bool kernels = false;
     int maxTraceDepth = 2;
     int outlineBudget = 40000;
     if (const char* t = std::getenv("FAKE_OWL_OUTLINE_BUDGET"))
@@ -3757,8 +4090,9 @@ int main(int argc, char** argv)
             runtime = argv[++i];
         else if (a == "--frame-layout" && i + 1 < argc)
             frameLayouts.push_back(argv[++i]);
-        else if (a == "--embed" && i + 2 < argc)
+        else if ((a == "--embed" || a == "--kernels") && i + 2 < argc)
         {
+            kernels = a == "--kernels";
             embedName = argv[++i];
             embedFile = argv[++i];
         }
@@ -3768,11 +4102,14 @@ int main(int argc, char** argv)
     if (input.empty() || runtime.empty() || (output.empty() && embedFile.empty()))
     {
         std::cerr << "usage: fake_owl_wgsl module.wasm --runtime WebGPURuntime.wgsl [-o module.wgsl] "
-                     "[--embed varName file.c] [--max-trace-depth n] [--debug-stores] [--outline-budget n] "
+                     "[--embed varName file.c | --kernels varName file.c] [--max-trace-depth n] [--debug-stores] [--outline-budget n] "
                      "[--frame-layout file.yaml]...\n";
         return 1;
     }
     Module m = readModule(readFile(input));
+    markLive(m);
+    if (!kernels && !m.kernels.empty())
+        fail("the module has kernels (use --kernels)");
     std::vector<uint8_t> rt = readFile(runtime);
     Writer w(m, maxTraceDepth, outlineBudget);
     // frame slots as variables: with the compile's frame layout
@@ -3786,7 +4123,8 @@ int main(int argc, char** argv)
         for (const std::string& f : frameLayouts)
             w.frames.readLayout(f);
         for (size_t i = m.numImportedFuncs; i < m.funcs.size(); ++i)
-            w.frames.analyze(i);
+            if (m.funcs[i].live)
+                w.frames.analyze(i);
         if (const char* fs = std::getenv("FAKE_OWL_FRAMES_STATS"))
             w.frames.stats(fs);
     }
@@ -3816,6 +4154,6 @@ int main(int argc, char** argv)
     if (!output.empty())
         std::ofstream(output, std::ios::binary) << wgsl;
     if (!embedFile.empty())
-        std::ofstream(embedFile, std::ios::binary) << embed(embedName, wgsl);
+        std::ofstream(embedFile, std::ios::binary) << (kernels ? w.embedKernels(embedName, wgsl) : embed(embedName, wgsl));
     return 0;
 }

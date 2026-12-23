@@ -16,4 +16,6 @@ extern "C"
     void fakeOwlMemoryAllocated(const void* p, size_t n, int hostWritable);
     void fakeOwlMemoryReleased(const void* p);
     void fakeOwlMemoryChanged(const void* p, size_t n);
+    // The host is about to read it
+    void fakeOwlMemoryRead(const void* p, size_t n);
 }

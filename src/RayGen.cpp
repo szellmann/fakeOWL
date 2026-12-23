@@ -19,7 +19,9 @@
 #include "RayGen.h"
 #include "Trace.h"
 
-void* optixLaunchParams;
+// optixLaunchParams, which device code only declares: modules that do not
+// define it themselves share this one (launches run one after another)
+alignas(16) unsigned char optixLaunchParams[1 << 14];
 
 namespace fake
 {
@@ -55,9 +57,7 @@ namespace fake
 
         if (params != nullptr)
         {
-            void* optixLaunchParams;
-            optixLaunchParams = (void*)module->optixLaunchParamsSym;
-            std::memcpy(optixLaunchParams, params->dataPtr, params->sizeOfVarStruct);
+            std::memcpy((void*)module->optixLaunchParamsSym, params->dataPtr, params->sizeOfVarStruct);
         }
 
         // Update all traversables to have a pointer to the current module!
@@ -119,9 +119,7 @@ namespace fake
 
         if (params != nullptr)
         {
-            //void* optixLaunchParams;
-            optixLaunchParams = (void*)module->optixLaunchParamsSym;
-            std::memcpy(optixLaunchParams, params->dataPtr, params->sizeOfVarStruct);
+            std::memcpy((void*)module->optixLaunchParamsSym, params->dataPtr, params->sizeOfVarStruct);
         }
 
         // Update all traversables to have a pointer to the current module!

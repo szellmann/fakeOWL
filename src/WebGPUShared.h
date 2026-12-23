@@ -18,6 +18,8 @@
 #include <visionaray/math/triangle.h>
 #include <visionaray/bvh.h>
 
+#include "TextureSampler.h"
+
 // Triangles' BVHs: Visionaray's compressed wide BVHs (1), or binary ones
 // (0), traversed with the short stack
 #ifndef FAKE_OWL_WEBGPU_CWBVH
@@ -119,24 +121,6 @@ namespace fake
         };
 
         enum { FlatInstanceShift = 16 };
-
-        // Texels as the device samples them
-        enum TexelFormat : uint32_t { TfRGBA8, TfRGBA32F, TfR8, TfR32F, TfFloat };
-
-        // A texture: what the texture registry's accessors point to
-        struct TextureDesc
-        {
-            uint32_t format;   // TexelFormat
-            uint32_t channels; // TfFloat: 1 to 4 floats
-            uint32_t dims;     // 1, 2 or 3
-            uint32_t size[3];
-            uint32_t rowPitch; // in bytes
-            uint32_t linear;   // filter mode
-            uint32_t normalized;
-            uint32_t srgb;
-            uint32_t addressMode[3]; // cudaTextureAddressMode
-            const uint8_t* texels;
-        };
 
         // fake::Texture::Reference, the texture registry's entry, which
         // texture handles point to

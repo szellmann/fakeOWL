@@ -1,187 +1,47 @@
 // Copyright 2021-2026 Stefan Zellmann
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <cstring>
 #include <memory>
+#include <vector>
 
 #include <fake/cuda.h>
 
 #include "Memory.h"
 #include "Texture.h"
 #include "TextureBackend.h"
+#include "TextureSampler.h"
 
-enum class CudaType {
-    Char1,
-    Char2,
-    Char3,
-    Char4,
-    Uchar1,
-    Uchar2,
-    Uchar3,
-    Uchar4,
-
-    Short1,
-    Short2,
-    Short3,
-    Short4,
-    Ushort1,
-    Ushort2,
-    Ushort3,
-    Ushort4,
-
-    Int1,
-    Int2,
-    Int3,
-    Int4,
-    Uint1,
-    Uint2,
-    Uint3,
-    Uint4,
-
-    Long1,
-    Long2,
-    Long3,
-    Long4,
-    Ulong1,
-    Ulong2,
-    Ulong3,
-    Ulong4,
-
-    Float1,
-    Float2,
-    Float3,
-    Float4,
-
-    Unknown,
-};
-
-inline size_t numBytes(CudaType t) {
-    switch (t) {
-    case CudaType::Char1:   return 1;
-    case CudaType::Char2:   return 2;
-    case CudaType::Char3:   return 3;
-    case CudaType::Char4:   return 4;
-    case CudaType::Uchar1:  return 1;
-    case CudaType::Uchar2:  return 2;
-    case CudaType::Uchar3:  return 3;
-    case CudaType::Uchar4:  return 4;
-
-    case CudaType::Short1:  return 2;
-    case CudaType::Short2:  return 4;
-    case CudaType::Short3:  return 6;
-    case CudaType::Short4:  return 8;
-    case CudaType::Ushort1: return 2;
-    case CudaType::Ushort2: return 4;
-    case CudaType::Ushort3: return 6;
-    case CudaType::Ushort4: return 8;
-
-    case CudaType::Int1:    return  4;
-    case CudaType::Int2:    return  8;
-    case CudaType::Int3:    return 12;
-    case CudaType::Int4:    return 16;
-    case CudaType::Uint1:   return  4;
-    case CudaType::Uint2:   return  8;
-    case CudaType::Uint3:   return 12;
-    case CudaType::Uint4:   return 16;
-
-    case CudaType::Float1:  return  4;
-    case CudaType::Float2:  return  8;
-    case CudaType::Float3:  return 12;
-    case CudaType::Float4:  return 16;
-
-    default: return 0;
+// Bytes per texel of an array, 0: not supported (channels of 8, 16 or 32
+// bits, all of the same size)
+static size_t bytesPerTexel(const cudaChannelFormatDesc& d)
+{
+    const int bits[4] = { d.x, d.y, d.z, d.w };
+    if (d.x != 8 && d.x != 16 && d.x != 32)
+        return 0;
+    size_t n = 0;
+    for (int i = 0; i < 4; ++i)
+    {
+        if (bits[i] == 0)
+            continue;
+        if (bits[i] != d.x || (i > 0 && bits[i - 1] == 0))
+            return 0;
+        ++n;
     }
-
-    return 0;
-}
-
-inline CudaType toCudaType(cudaChannelFormatDesc d) {
-    if (d.x==8 && d.y==0 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Char1;
-    else if (d.x==8 && d.y==8 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Char2;
-    else if (d.x==8 && d.y==8 && d.z==8 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Char3;
-    else if (d.x==8 && d.y==8 && d.z==8 && d.w==8 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Char4;
-    else if (d.x==8 && d.y==0 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uchar1;
-    else if (d.x==8 && d.y==8 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uchar2;
-    else if (d.x==8 && d.y==8 && d.z==8 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uchar3;
-    else if (d.x==8 && d.y==8 && d.z==8 && d.w==8 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uchar4;
-
-    else if (d.x==16 && d.y==0 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Short1;
-    else if (d.x==16 && d.y==16 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Short2;
-    else if (d.x==16 && d.y==16 && d.z==16 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Short3;
-    else if (d.x==16 && d.y==16 && d.z==16 && d.w==16 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Short4;
-    else if (d.x==16 && d.y==0 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Ushort1;
-    else if (d.x==16 && d.y==16 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Ushort2;
-    else if (d.x==16 && d.y==16 && d.z==16 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Ushort3;
-    else if (d.x==16 && d.y==16 && d.z==16 && d.w==16 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Ushort4;
-
-    else if (d.x==32 && d.y==0 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Int1;
-    else if (d.x==32 && d.y==32 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Int2;
-    else if (d.x==32 && d.y==32 && d.z==32 && d.w==0 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Int3;
-    else if (d.x==32 && d.y==32 && d.z==32 && d.w==32 && d.f == cudaChannelFormatKindSigned)
-        return CudaType::Int4;
-    else if (d.x==32 && d.y==0 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uint1;
-    else if (d.x==32 && d.y==32 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uint2;
-    else if (d.x==32 && d.y==32 && d.z==32 && d.w==0 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uint3;
-    else if (d.x==32 && d.y==32 && d.z==32 && d.w==32 && d.f == cudaChannelFormatKindUnsigned)
-        return CudaType::Uint4;
-
-    else if (d.x==32 && d.y==0 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindFloat)
-        return CudaType::Float1;
-    else if (d.x==32 && d.y==32 && d.z==0 && d.w==0 && d.f == cudaChannelFormatKindFloat)
-        return CudaType::Float2;
-    else if (d.x==32 && d.y==32 && d.z==32 && d.w==0 && d.f == cudaChannelFormatKindFloat)
-        return CudaType::Float3;
-    else if (d.x==32 && d.y==32 && d.z==32 && d.w==32 && d.f == cudaChannelFormatKindFloat)
-        return CudaType::Float4;
-
-    return CudaType::Unknown;
-}
-
-inline unsigned numFloatChannels(CudaType t) {
-    switch (t) {
-    case CudaType::Float1:  return 1;
-    case CudaType::Float2:  return 2;
-    case CudaType::Float3:  return 3;
-    case CudaType::Float4:  return 4;
-
-    default: return 0;
-    }
+    return n * size_t(d.x) / 8;
 }
 
 struct cudaArray
 {
-    cudaArray(size_t w, size_t h, CudaType t)
+    cudaArray(const cudaChannelFormatDesc& desc, size_t w, size_t h, size_t d)
         : width(w)
-        , height(h)
-        , type(t)
-        , storage(fake::createArrayStorage(numFloatChannels(t), w, h))
+        , height(h > 0 ? h : 1)
+        , depth(d > 0 ? d : 1)
+        , texelSize(bytesPerTexel(desc))
     {
-        if (!storage) {
-            width = height = 0;
-            type = CudaType::Unknown;
-        }
+        if (texelSize != 0 && w != 0)
+            storage = fake::createArrayStorage(desc, w, h, d);
     }
 
     char* data()
@@ -189,9 +49,10 @@ struct cudaArray
         return storage ? storage->data() : nullptr;
     }
 
-    size_t width = 0;
-    size_t height = 0;
-    CudaType type = CudaType::Unknown;
+    size_t width;
+    size_t height;
+    size_t depth;
+    size_t texelSize;
     std::unique_ptr<fake::ArrayStorage> storage;
 };
 
@@ -202,17 +63,37 @@ cudaError_t cudaDestroyTextureObject(cudaTextureObject_t texObject)
     return cudaSuccess;
 }
 
+cudaError_t cudaMalloc3DArray(cudaArray_t* array,
+                              const cudaChannelFormatDesc* desc,
+                              cudaExtent extent,
+                              unsigned flags)
+{
+    (void)flags;
+
+    *array = new cudaArray(*desc, extent.width, extent.height, extent.depth);
+
+    if ((*array)->storage == nullptr)
+    {
+        delete *array;
+        *array = nullptr;
+        return cudaErrorInvalidValue;
+    }
+
+    return cudaSuccess;
+}
+
 cudaError_t cudaMallocArray(cudaArray_t* array,
                             const cudaChannelFormatDesc* desc,
                             size_t width,
                             size_t height,
                             unsigned flags)
 {
-    *array = new cudaArray(width,height,toCudaType(*desc));
+    return cudaMalloc3DArray(array, desc, { width, height, 0 }, flags);
+}
 
-    if ((*array)->width==0 || (*array)->height==0 || (*array)->type==CudaType::Unknown || (*array)->storage==nullptr)
-        return cudaErrorInvalidValue;
-
+cudaError_t cudaFreeArray(cudaArray_t array)
+{
+    delete array;
     return cudaSuccess;
 }
 
@@ -225,21 +106,59 @@ cudaError_t cudaMemcpy2DToArray(cudaArray_t dst,
                                 size_t height,  /* in rows */
                                 cudaMemcpyKind kind)
 {
-    if (0/*spitch exceeds max value*/)
-        return cudaErrorInvalidPitchValue;
+    (void)kind;
 
     if (width > spitch)
-        return cudaErrorInvalidValue;
+        return cudaErrorInvalidPitchValue;
 
-    if (wOffset + width > dst->width * numBytes(dst->type))
+    const size_t rowSize = dst->width * dst->texelSize;
+
+    if (wOffset + width > rowSize || hOffset + height > dst->height)
         return cudaErrorInvalidValue;
 
     // TODO: invalid copy direction..
 
-    for (size_t row=hOffset; row!=hOffset+height; ++row) {
-        size_t index = row * spitch + wOffset;
-        memcpy((char *)dst->data()+index,((const char*)src)+index,width);
-        fakeOwlMemoryChanged((char *)dst->data()+index,width);
+    if (width == 0 || height == 0)
+        return cudaSuccess;
+
+    fakeOwlMemoryRead(src, (height - 1) * spitch + width);
+    for (size_t row = 0; row != height; ++row) {
+        char* to = dst->data() + (hOffset + row) * rowSize + wOffset;
+        memcpy(to, (const char*)src + row * spitch, width);
+        fakeOwlMemoryChanged(to, width);
+    }
+
+    return cudaSuccess;
+}
+
+cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms* p)
+{
+    // Extents and positions are in texels
+    cudaArray* dst = p->dstArray;
+    if (dst == nullptr || p->srcPtr.ptr == nullptr || p->srcArray != nullptr)
+        return cudaErrorInvalidValue;
+
+    const cudaExtent& e = p->extent;
+    if (p->dstPos.x + e.width > dst->width || p->dstPos.y + e.height > dst->height
+     || p->dstPos.z + e.depth > dst->depth)
+        return cudaErrorInvalidValue;
+    if (e.width == 0 || e.height == 0 || e.depth == 0)
+        return cudaSuccess;
+
+    const size_t rowSize = dst->width * dst->texelSize;
+    const size_t width = e.width * dst->texelSize;
+    const size_t slicePitch = p->srcPtr.pitch * p->srcPtr.ysize;
+    const char* src = (const char*)p->srcPtr.ptr + p->srcPos.z * slicePitch
+            + p->srcPos.y * p->srcPtr.pitch + p->srcPos.x * dst->texelSize;
+
+    fakeOwlMemoryRead(src, (e.depth - 1) * slicePitch + (e.height - 1) * p->srcPtr.pitch + width);
+    for (size_t z = 0; z != e.depth; ++z) {
+        for (size_t y = 0; y != e.height; ++y) {
+            char* to = dst->data() + ((p->dstPos.z + z) * dst->height + p->dstPos.y + y) * rowSize
+                    + p->dstPos.x * dst->texelSize;
+            memcpy(to, src + z * slicePitch + y * p->srcPtr.pitch, width);
+            fakeOwlMemoryChanged(to, width);
+        }
     }
 
     return cudaSuccess;
@@ -250,19 +169,98 @@ cudaError_t cudaCreateTextureObject(cudaTextureObject_t* pTexObject,
                                     const cudaTextureDesc* pTexDesc,
                                     const cudaResourceViewDesc* pResViewDesc)
 {
+    (void)pResViewDesc;
+
+    if (pResDesc->resType != cudaResourceTypeArray)
+        return cudaErrorInvalidValue;
+
     cudaArray* arr = pResDesc->res.array.array;
 
-    if (1) {
-        const void* accessor = arr->storage->createAccessor(*pTexDesc);
+    const void* accessor = arr->storage->createAccessor(*pTexDesc);
 
-        fake::Texture::Reference ref = { OWL_TEXEL_FORMAT_RGBA32F, accessor };
+    fake::Texture::Reference ref = { OWLTexelFormat(fake::TexelFormatArray), accessor };
 
-        *pTexObject = registerTexture(ref);
-    }
+    *pTexObject = registerTexture(ref);
 
     return cudaSuccess;
 }
 
+
+// Array storage and sampling with TextureSampler.h
+
+namespace fake
+{
+    namespace
+    {
+        class SampledArrayStorage : public ArrayStorage
+        {
+        public:
+            SampledArrayStorage(const cudaChannelFormatDesc& format, size_t width, size_t height, size_t depth)
+                : texels(bytesPerTexel(format) * width * std::max<size_t>(height, 1) * std::max<size_t>(depth, 1))
+            {
+                bool isSigned = format.f == cudaChannelFormatKindSigned;
+                desc.format = format.x == 8 ? (isSigned ? TfSnorm8 : TfUnorm8)
+                        : format.x == 32 ? TfFloat
+                        : format.f == cudaChannelFormatKindFloat ? TfHalf
+                        : isSigned ? TfSnorm16 : TfUnorm16;
+                desc.channels = uint32_t(bytesPerTexel(format) * 8 / format.x);
+                desc.dims = depth > 0 ? 3 : height > 1 ? 2 : 1;
+                desc.size[0] = uint32_t(width);
+                desc.size[1] = uint32_t(std::max<size_t>(height, 1));
+                desc.size[2] = uint32_t(std::max<size_t>(depth, 1));
+                desc.rowPitch = uint32_t(width * bytesPerTexel(format));
+                desc.texels = texels.data();
+                fakeOwlMemoryChanged(texels.data(), texels.size());
+            }
+
+            char* data() override
+            {
+                return (char*)texels.data();
+            }
+
+            const void* createAccessor(const cudaTextureDesc& cd) override
+            {
+                accessors.emplace_back(new TextureDesc(desc));
+                TextureDesc& t = *accessors.back();
+                t.linear = cd.filterMode == cudaFilterModeLinear;
+                t.normalized = cd.normalizedCoords != 0;
+                t.srgb = cd.sRGB != 0;
+                for (int i = 0; i < 3; ++i)
+                    t.addressMode[i] = uint32_t(cd.addressMode[i]);
+                for (int i = 0; i < 4; ++i)
+                    t.borderColor[i] = cd.borderColor[i];
+                fakeOwlMemoryChanged(&t, sizeof(t));
+                return &t;
+            }
+
+        private:
+            TextureDesc desc = {};
+            std::vector<uint8_t> texels;
+            std::vector<std::unique_ptr<TextureDesc>> accessors;
+        };
+    }
+
+    std::unique_ptr<ArrayStorage> createSampledArrayStorage(
+            const cudaChannelFormatDesc& format, size_t width, size_t height, size_t depth)
+    {
+        // (32 bit integers cannot be read as normalized floats)
+        if (bytesPerTexel(format) == 0 || (format.x == 32 && format.f != cudaChannelFormatKindFloat)
+         || (format.x == 8 && format.f == cudaChannelFormatKindFloat))
+            return nullptr;
+        return std::make_unique<SampledArrayStorage>(format, width, height, depth);
+    }
+
+    bool sampleArrayTexture(float4& result, cudaTextureObject_t obj, float tcx, float tcy, float tcz)
+    {
+        const Texture::Reference* ref = (const Texture::Reference*)obj;
+        if (ref == nullptr || int(ref->texelFormat) != TexelFormatArray)
+            return false;
+        float r[4];
+        sampleTexture((const TextureDesc*)ref->accessor, tcx, tcy, tcz, r);
+        result = { r[0], r[1], r[2], r[3] };
+        return true;
+    }
+} // fake
 
 
 // Kernel launches (fake::parallelFor is in KernelLaunch.cpp)
@@ -287,6 +285,7 @@ namespace fake
         void memoryAllocated(const void* p, size_t n, bool hostWritable);
         void memoryReleased(const void* p);
         void memoryChanged(const void* p, size_t n);
+        void memoryRead(const void* p, size_t n);
     }
 }
 #endif
@@ -313,6 +312,15 @@ extern "C" void fakeOwlMemoryChanged(const void* p, size_t n)
 {
 #ifdef FAKE_OWL_BACKEND_WEBGPU
     fake::webgpu::memoryChanged(p, n);
+#else
+    (void)p; (void)n;
+#endif
+}
+
+extern "C" void fakeOwlMemoryRead(const void* p, size_t n)
+{
+#ifdef FAKE_OWL_BACKEND_WEBGPU
+    fake::webgpu::memoryRead(p, n);
 #else
     (void)p; (void)n;
 #endif

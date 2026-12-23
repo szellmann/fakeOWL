@@ -11,6 +11,10 @@
 #include "Accel.h"
 #include "Trace.h"
 
+#ifdef RTC_NAMESPACE_USE
+RTC_NAMESPACE_USE // (Embree built with EMBREE_API_NAMESPACE)
+#endif
+
 namespace fake
 {
     class Geom;

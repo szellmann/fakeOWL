@@ -113,12 +113,13 @@ namespace fake
     }
 #endif
 
-    typedef struct
-    {
-        void* currentModule;
-        void* traversables;
-        uint64_t index;
-    } TraversableHandle;
+    /* A handle as OptiX' (an integer; 0: no traversable), the traversable's
+       index + 1. Of pointer size: programs also keep handles in pointers. */
+#ifdef __wasm32__
+    typedef uintptr_t TraversableHandle;
+#else
+    typedef unsigned long long TraversableHandle;
+#endif
 } // fake
 
 #define OPTIX_BOUNDS_PROGRAM(programName) \

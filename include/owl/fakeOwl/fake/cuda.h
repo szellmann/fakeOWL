@@ -15,12 +15,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __EMSCRIPTEN__
+// (which CUDA hosts' C++ headers include, and projects rely on)
+#include <unistd.h>
+#endif
 
 #if !defined(__CUDACC__) && !defined(CUDARTAPI)
 
 #define __CUDACC__ 1
 
-#define __global__
+#ifndef CUDA_VERSION
+# define CUDA_VERSION 12000 // (the API's version, which libraries check)
+#endif
+
+// Kernels: exported from device code (compiled with __CUDA_ARCH__), from
+// which launches look them up by name (see launchDeviceKernel())
+// (in GPU device code, launches make their entry points: fake::KernelEntry)
+#if defined(__CUDA_ARCH__) && !defined(_MSC_VER) && !defined(FAKE_OWL_DEVICE_IR)
+# define __global__ __attribute__((used, visibility("default")))
+#else
+# define __global__
+#endif
 #define __constant__
 #define __host__
 #define __device__
@@ -46,6 +61,9 @@ typedef enum cudaError {
   cudaErrorInvalidValue      =  1,
   cudaErrorMemoryAllocation  =  2,
   cudaErrorInvalidPitchValue = 12,
+  cudaErrorInvalidDevice     = 101,
+  cudaErrorPeerAccessAlreadyEnabled = 704,
+  cudaErrorPeerAccessNotEnabled     = 705,
 } cudaError_t;
 
 enum cudaChannelFormatKind
@@ -100,7 +118,8 @@ enum cudaTextureFilterMode {
 
 enum cudaTextureReadMode {
     cudaReadModeElementType    = 0,
-    cudaReadModeNormaizedFloat = 1,
+    cudaReadModeNormalizedFloat = 1,
+    cudaReadModeNormaizedFloat = cudaReadModeNormalizedFloat, // (as fakeOwl misspelled it before)
 };
 
 #ifdef FAKE_OWL_DEVICE_IR
@@ -183,6 +202,12 @@ static const char* cudaGetErrorString(cudaError_t err)
         return "memory allocation";
     } else if (err == cudaErrorInvalidPitchValue) {
         return "invalid pitch value";
+    } else if (err == cudaErrorInvalidDevice) {
+        return "invalid device ordinal";
+    } else if (err == cudaErrorPeerAccessAlreadyEnabled) {
+        return "peer access is already enabled";
+    } else if (err == cudaErrorPeerAccessNotEnabled) {
+        return "peer access has not been enabled";
     }
 
     return "unknown error";
@@ -207,12 +232,20 @@ extern "C"
     void fakeOwlMemoryAllocated(const void* p, size_t n, int hostWritable);
     void fakeOwlMemoryReleased(const void* p);
     void fakeOwlMemoryChanged(const void* p, size_t n);
+    // The host is about to read [p, p + n), which launches may have written
+    void fakeOwlMemoryRead(const void* p, size_t n);
 }
 
 __host__
 static cudaError_t cudaMalloc(void** devPtr, size_t size)
 {
+#ifdef _MSC_VER
     *devPtr = malloc(size);
+#else
+    // (CUDA's memory is aligned to 256 bytes, malloc()'s to 8 or 16)
+    if (posix_memalign(devPtr, 256, size) != 0)
+        *devPtr = nullptr;
+#endif
     fake::lastCudaError = (*devPtr || size == 0) ? cudaSuccess : cudaErrorMemoryAllocation;
     fakeOwlMemoryAllocated(*devPtr, size, 0);
     return fake::lastCudaError;
@@ -251,7 +284,8 @@ __host__
 static cudaError_t cudaMemcpy(void* dst, const void* src, size_t count, cudaMemcpyKind kind)
 {
     (void)kind;
-    memcpy(dst, src, count);
+    fakeOwlMemoryRead(src, count);
+    memmove(dst, src, count);
     fakeOwlMemoryChanged(dst, count);
     return cudaSuccess;
 }
@@ -262,6 +296,122 @@ static cudaError_t cudaMemset(void* devPtr, int value, size_t count)
     memset(devPtr, value, count);
     fakeOwlMemoryChanged(devPtr, count);
     return cudaSuccess;
+}
+
+// Streams: whatever is put into one has completed when the call returns
+
+struct CUstream_st;
+typedef CUstream_st* cudaStream_t;
+
+enum { cudaStreamDefault = 0x00, cudaStreamNonBlocking = 0x01 };
+
+__host__
+static cudaError_t cudaStreamCreate(cudaStream_t* stream)
+{
+    // (streams have no state, but differ from the default one)
+    *stream = (cudaStream_t)malloc(1);
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaStreamCreateWithFlags(cudaStream_t* stream, unsigned flags)
+{
+    (void)flags;
+    return cudaStreamCreate(stream);
+}
+
+__host__
+static cudaError_t cudaStreamDestroy(cudaStream_t stream)
+{
+    free(stream);
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaStreamSynchronize(cudaStream_t stream)
+{
+    (void)stream;
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaStreamQuery(cudaStream_t stream)
+{
+    (void)stream;
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaMemcpyAsync(void* dst, const void* src, size_t count, cudaMemcpyKind kind,
+                                   cudaStream_t stream = 0)
+{
+    (void)stream;
+    return cudaMemcpy(dst, src, count, kind);
+}
+
+__host__
+static cudaError_t cudaMemsetAsync(void* devPtr, int value, size_t count, cudaStream_t stream = 0)
+{
+    (void)stream;
+    return cudaMemset(devPtr, value, count);
+}
+
+// Devices: there is one
+
+struct cudaDeviceProp {
+    char name[256];
+    size_t totalGlobalMem;
+    int pciBusID;
+    int pciDeviceID;
+    int pciDomainID;
+    int multiProcessorCount;
+    int integrated;
+};
+
+__host__
+static cudaError_t cudaGetDeviceCount(int* count)
+{
+    *count = 1;
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaGetDevice(int* device)
+{
+    *device = 0;
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaSetDevice(int device)
+{
+    return device == 0 ? cudaSuccess : cudaErrorInvalidDevice;
+}
+
+__host__
+static cudaError_t cudaGetDeviceProperties(cudaDeviceProp* prop, int device)
+{
+    if (device != 0)
+        return cudaErrorInvalidDevice;
+    memset(prop, 0, sizeof(*prop));
+    snprintf(prop->name, sizeof(prop->name), "fakeOwl");
+    prop->multiProcessorCount = 1;
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaDeviceCanAccessPeer(int* canAccessPeer, int device, int peerDevice)
+{
+    (void)device; (void)peerDevice;
+    *canAccessPeer = 0;
+    return cudaSuccess;
+}
+
+__host__
+static cudaError_t cudaDeviceEnablePeerAccess(int peerDevice, unsigned flags)
+{
+    (void)peerDevice; (void)flags;
+    return cudaErrorInvalidDevice;
 }
 
 template <typename T>
@@ -505,10 +655,53 @@ namespace fake
     KernelBuiltins& kernelBuiltins();
 }
 
+#if defined(FAKE_OWL_DEVICE_IR)
+// GPU device code: from the backend's runtime; the variables' members are
+// properties, as in clang's CUDA headers (needs -fdeclspec)
+extern "C"
+{
+    unsigned fakeOwlThreadIdx(unsigned dim);
+    unsigned fakeOwlBlockIdx(unsigned dim);
+    unsigned fakeOwlBlockDim(unsigned dim);
+    unsigned fakeOwlGridDim(unsigned dim);
+}
+
+#define FAKE_CUDA_BUILTIN(type, name, func)                               \
+    struct type                                                           \
+    {                                                                     \
+        __declspec(property(get = getX)) unsigned x;                      \
+        __declspec(property(get = getY)) unsigned y;                      \
+        __declspec(property(get = getZ)) unsigned z;                      \
+        static inline unsigned getX() { return func(0); }                 \
+        static inline unsigned getY() { return func(1); }                 \
+        static inline unsigned getZ() { return func(2); }                 \
+        operator uint3() const { return { func(0), func(1), func(2) }; }  \
+        operator dim3() const { return { func(0), func(1), func(2) }; }   \
+    };                                                                    \
+    static constexpr type name = {};
+
+namespace fake
+{
+    namespace builtins
+    {
+        FAKE_CUDA_BUILTIN(ThreadIdx, threadIdx, fakeOwlThreadIdx)
+        FAKE_CUDA_BUILTIN(BlockIdx, blockIdx, fakeOwlBlockIdx)
+        FAKE_CUDA_BUILTIN(BlockDim, blockDim, fakeOwlBlockDim)
+        FAKE_CUDA_BUILTIN(GridDim, gridDim, fakeOwlGridDim)
+    }
+}
+#undef FAKE_CUDA_BUILTIN
+
+using fake::builtins::threadIdx;
+using fake::builtins::blockIdx;
+using fake::builtins::blockDim;
+using fake::builtins::gridDim;
+#else
 static thread_local const uint3& threadIdx = fake::kernelBuiltins().threadIdx;
 static thread_local const uint3& blockIdx = fake::kernelBuiltins().blockIdx;
 static thread_local const dim3& blockDim = fake::kernelBuiltins().blockDim;
 static thread_local const dim3& gridDim = fake::kernelBuiltins().gridDim;
+#endif
 
 /* Driver API typedefs */
 struct CUarray_st;
@@ -523,7 +716,6 @@ typedef CUdevice_v1 CUdevice;
 typedef unsigned CUdeviceptr_v2;
 typedef CUdeviceptr_v2 CUdeviceptr;
 
-struct CUstream_st;
 typedef CUstream_st* CUstream;
 
 struct CUevent_st;
@@ -535,11 +727,13 @@ typedef cudaGraphicsResource* cudaGraphicsResource_t;
 
 namespace fake
 {
+    // (of pointer size: programs also keep handles in pointers)
+#ifdef __wasm32__
+    typedef uintptr_t TextureHandle;
+#else
     typedef unsigned long long TextureHandle;
+#endif
 }
-
-typedef struct {
-} cudaStream_t;
 
 typedef fake::TextureHandle cudaTextureObject_t;
 typedef fake::TextureHandle CUtexObject;
@@ -578,6 +772,51 @@ struct cudaResourceDesc {
         } pitch2D;
     } res;
 };
+
+struct cudaExtent {
+    size_t width;  // in elements for arrays, in bytes for memory
+    size_t height;
+    size_t depth;
+};
+
+struct cudaPos {
+    size_t x, y, z;
+};
+
+struct cudaPitchedPtr {
+    void* ptr;
+    size_t pitch;
+    size_t xsize;
+    size_t ysize;
+};
+
+struct cudaMemcpy3DParms {
+    cudaArray_t srcArray;
+    struct cudaPos srcPos;
+    struct cudaPitchedPtr srcPtr;
+
+    cudaArray_t dstArray;
+    struct cudaPos dstPos;
+    struct cudaPitchedPtr dstPtr;
+
+    struct cudaExtent extent;
+    enum cudaMemcpyKind kind;
+};
+
+inline cudaExtent make_cudaExtent(size_t w, size_t h, size_t d)
+{
+    return { w, h, d };
+}
+
+inline cudaPos make_cudaPos(size_t x, size_t y, size_t z)
+{
+    return { x, y, z };
+}
+
+inline cudaPitchedPtr make_cudaPitchedPtr(void* d, size_t p, size_t xsz, size_t ysz)
+{
+    return { d, p, xsz, ysz };
+}
 
 struct cudaResourceViewDesc {
     enum cudaResourceViewFormat format;
@@ -674,9 +913,24 @@ inline float4 make_float4(float x, float y, float z, float w)
 
 #include "cuda_intrinsics.h"
 
+#if defined(FAKE_OWL_DEVICE_IR) && defined(__wasm32__)
+// WebGPU device code: atomics from the runtime (clang's become plain loads
+// and stores without -matomics)
+# define FAKE_CUDA_WGSL_ATOMICS
+extern "C"
+{
+    int fakeOwlAtomicAdd(int* addr, int val);
+    float fakeOwlAtomicAddF32(float* addr, float val);
+    unsigned fakeOwlAtomicCAS(unsigned* addr, unsigned compare, unsigned val);
+    void fakeOwlAtomic64Unsupported(); // (reported by fake_owl_wgsl)
+}
+#endif
+
 inline int atomicAdd(int* addr, int val)
 {
-#ifdef _MSC_VER
+#if defined(FAKE_CUDA_WGSL_ATOMICS)
+    return fakeOwlAtomicAdd(addr, val);
+#elif defined(_MSC_VER)
     return _InterlockedExchangeAdd((volatile long*)addr, val);
 #else
     return __atomic_fetch_add(addr, val, __ATOMIC_RELAXED);
@@ -690,7 +944,22 @@ namespace fake
     inline T atomicUpdate(T* addr, T val, Op op)
     {
         static_assert(sizeof(T) == 4 || sizeof(T) == 8, "32 or 64 bit types only");
-#ifdef _MSC_VER
+#if defined(FAKE_CUDA_WGSL_ATOMICS)
+        T old = *(volatile T*)addr;
+        if constexpr (sizeof(T) == 4)
+        {
+            for (;;)
+            {
+                T prev = (T)fakeOwlAtomicCAS((unsigned*)addr, (unsigned)old, (unsigned)op(old, val));
+                if (prev == old)
+                    break;
+                old = prev;
+            }
+        }
+        else
+            fakeOwlAtomic64Unsupported();
+        return old;
+#elif defined(_MSC_VER)
         if constexpr (sizeof(T) == 4)
         {
             long old = *(volatile long*)addr;
@@ -723,6 +992,25 @@ namespace fake
     }
 }
 
+namespace fake
+{
+    template <typename T>
+    inline T atomicCompareExchange(T* addr, T compare, T val)
+    {
+#if defined(FAKE_CUDA_WGSL_ATOMICS)
+        if constexpr (sizeof(T) == 4)
+            return (T)fakeOwlAtomicCAS((unsigned*)addr, (unsigned)compare, (unsigned)val);
+        fakeOwlAtomic64Unsupported();
+        return compare;
+#elif defined(_MSC_VER)
+        return atomicUpdate(addr, val, [compare](T a, T b) { return a == compare ? b : a; });
+#else
+        __atomic_compare_exchange_n(addr, &compare, val, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
+        return compare;
+#endif
+    }
+}
+
 #define FAKE_CUDA_ATOMIC_MINMAX(T)                                                        \
     inline T atomicMin(T* addr, T val)                                                    \
     { return fake::atomicUpdate(addr, val, [](T a, T b) { return b < a ? b : a; }); }     \
@@ -736,7 +1024,7 @@ FAKE_CUDA_ATOMIC_MINMAX(unsigned long long)
 
 #define FAKE_CUDA_ATOMIC_INT(T)                                                            \
     inline T atomicCAS(T* addr, T compare, T val)                                         \
-    { return fake::atomicUpdate(addr, val, [compare](T a, T b) { return a == compare ? b : a; }); } \
+    { return fake::atomicCompareExchange(addr, compare, val); }                           \
     inline T atomicExch(T* addr, T val)                                                   \
     { return fake::atomicUpdate(addr, val, [](T, T b) { return b; }); }                   \
     inline T atomicSub(T* addr, T val)                                                    \
@@ -771,7 +1059,9 @@ inline float atomicExch(float* addr, float val)
 
 inline float atomicAdd(float* addr, float val)
 {
-#if defined(FAKE_OWL_DEVICE_IR)
+#if defined(FAKE_CUDA_WGSL_ATOMICS)
+    return fakeOwlAtomicAddF32(addr, val);
+#elif defined(FAKE_OWL_DEVICE_IR)
     return __atomic_fetch_add(addr, val, __ATOMIC_RELAXED);
 #else
     unsigned int* bits = (unsigned int*)addr;
@@ -845,6 +1135,166 @@ namespace fake
                     &runThread);
     }
 }
+
+// ------------------------------------------------------------------
+// Device kernels: with FAKE_OWL_DEVICE_KERNELS (nvidia_owl_compat.cmake), .cu
+// files are compiled twice, as by nvcc: as host code, and with __CUDA_ARCH__
+// as device code, which becomes a kernel module (a shared library, or with
+// the WebGPU backend a WGSL module). Host code only names a kernel, and may
+// declare it without a definition; launches look it up in the modules:
+//
+//   kernel<<<config>>>(args)
+//     -> fake::launchDeviceKernel<&kernel>(fake::LaunchConfig(config), args)
+// ------------------------------------------------------------------
+
+extern "C"
+{
+    // Generated for each .cu file
+    typedef struct
+    {
+        const char* demangled; // e.g. "ns::kernel(int, float*)"
+        const char* symbol;
+    } FakeOwlKernelName;
+
+    typedef struct
+    {
+        const char* code; // the shared library's path, or WGSL
+        const FakeOwlKernelName* kernels;
+        int numKernels;
+    } FakeOwlKernelModule;
+
+    // In libowl
+    int fakeOwlRegisterKernels(const FakeOwlKernelModule* module);
+    // The kernel K of typeName, the (mangled) name of the type KernelTag<K>;
+    // reports an error and returns null if there is none
+    const void* fakeOwlFindKernel(const char* typeName);
+    // CPU backends: the kernel's function
+    const void* fakeOwlKernelFunction(const void* kernel);
+    // (GPU backends: null, and args as laid out by fake::KernelArgs)
+    void fakeOwlLaunchKernel(const void* kernel, const unsigned* grid, const unsigned* block,
+                             const void* args, unsigned size);
+}
+
+#if !defined(_MSC_VER) && __cplusplus >= 201703L
+#include <tuple>
+#include <type_traits>
+#include <typeinfo>
+#include <utility>
+
+namespace fake
+{
+    // Names a kernel, with its template arguments and parameters (which
+    // __PRETTY_FUNCTION__ omits)
+    template <auto K>
+    struct KernelTag {};
+
+    // GPU backends: a launch's arguments, one after the other, each aligned
+    // as its type (references: what they refer to)
+    template <typename... Params>
+    struct KernelArgs
+    {
+        template <typename P>
+        using Value = std::remove_cv_t<std::remove_reference_t<P>>;
+
+        struct Layout
+        {
+            size_t offsets[sizeof...(Params) + 1] = {};
+            size_t size = 0;
+        };
+
+        static constexpr Layout layout()
+        {
+            Layout l;
+            size_t i = 0;
+            ((l.size = (l.size + alignof(Value<Params>) - 1) / alignof(Value<Params>) * alignof(Value<Params>),
+              l.offsets[i++] = l.size,
+              l.size += sizeof(Value<Params>)), ...);
+            return l;
+        }
+    };
+
+#ifdef FAKE_OWL_DEVICE_IR
+    // The entry point of a kernel in GPU device code: calls it with its own
+    // copies of the arguments. Every launch makes one (of kernels defined in
+    // the same file), fake_owl_air and fake_owl_wgsl find them by name
+    template <typename P>
+    struct KernelArg
+    {
+        typedef std::remove_cv_t<std::remove_reference_t<P>> T;
+        // (as bytes: types may not be default constructible)
+        alignas(T) unsigned char bytes[sizeof(T)];
+
+        inline __attribute__((always_inline)) KernelArg(const unsigned char* arg)
+        {
+            __builtin_memcpy(bytes, __builtin_assume_aligned(arg, alignof(T)), sizeof(T));
+        }
+
+        inline __attribute__((always_inline)) T& get() { return *(T*)bytes; }
+    };
+
+    template <auto K, typename... Params>
+    struct KernelEntry
+    {
+        template <size_t... I>
+        static inline __attribute__((always_inline)) void call(const unsigned char* args, std::index_sequence<I...>)
+        {
+            constexpr auto layout = KernelArgs<Params...>::layout();
+            [[clang::always_inline]] K(static_cast<Params>(KernelArg<Params>(args + layout.offsets[I]).get())...);
+        }
+
+        __attribute__((used, visibility("default"))) static void fakeOwlKernelEntry(const unsigned char* args)
+        {
+            call(args, std::index_sequence_for<Params...>());
+        }
+    };
+#endif
+
+    template <auto K, typename... Params, typename... Args>
+    void launchDeviceKernelImpl(void (*)(Params...), const LaunchConfig& config, const Args&... args)
+    {
+        static_assert(sizeof...(Params) == sizeof...(Args), "wrong number of kernel arguments");
+#ifdef FAKE_OWL_DEVICE_IR
+        // (host code, seen by the device pass)
+        (void)config;
+        (void)&KernelEntry<K, Params...>::fakeOwlKernelEntry;
+#else
+        // As CUDA, launches nothing for an empty grid
+        if (size_t(config.grid.x) * config.grid.y * config.grid.z * config.block.x * config.block.y * config.block.z == 0)
+            return;
+        static const void* const kernel = fakeOwlFindKernel(typeid(KernelTag<K>).name());
+        if (kernel == nullptr)
+            return;
+        // The arguments, converted to the parameters' types
+        std::tuple<std::remove_cv_t<std::remove_reference_t<Params>>...> params(args...);
+        if (auto func = (void (*)(Params...))fakeOwlKernelFunction(kernel))
+        {
+            // CPU backends (each thread's call copies the parameters)
+            launchKernel(config, [&]() { std::apply(func, params); });
+            return;
+        }
+        constexpr auto layout = KernelArgs<Params...>::layout();
+        alignas(16) unsigned char data[layout.size + 16] = {};
+        size_t i = 0;
+        std::apply([&](const auto&... p) { (memcpy(data + layout.offsets[i++], (const void*)&p, sizeof(p)), ...); }, params);
+        const unsigned grid[3] = { config.grid.x, config.grid.y, config.grid.z };
+        const unsigned block[3] = { config.block.x, config.block.y, config.block.z };
+        fakeOwlLaunchKernel(kernel, grid, block, data, unsigned(layout.size));
+#endif
+    }
+
+    template <auto K, typename... Args>
+    void launchDeviceKernel(const LaunchConfig& config, const Args&... args)
+    {
+#ifdef __CUDA_ARCH__
+        // (instantiates template kernels in the device code)
+        launchDeviceKernelImpl<K>(K, config, args...);
+#else
+        // (does not refer to the kernel, which may not have a host definition)
+        launchDeviceKernelImpl<K>(decltype(K)(nullptr), config, args...);
+#endif
+    }
+}
+#endif
 
 // Kernel threads run independently of each other (see above)
 inline void __syncthreads()
@@ -994,6 +1444,17 @@ namespace fake
         static cudaChannelFormatDesc get() { return {0,0,0,0,cudaChannelFormatKindUnsigned}; }
     };
 
+    template <> struct ChannelFormatDesc<signed char> : ChannelFormatDesc<char1> {};
+    template <> struct ChannelFormatDesc<unsigned char> : ChannelFormatDesc<uchar1> {};
+    template <> struct ChannelFormatDesc<short> : ChannelFormatDesc<short1> {};
+    template <> struct ChannelFormatDesc<unsigned short> : ChannelFormatDesc<ushort1> {};
+    template <> struct ChannelFormatDesc<int> : ChannelFormatDesc<int1> {};
+    template <> struct ChannelFormatDesc<unsigned int> : ChannelFormatDesc<uint1> {};
+
+    template <> struct ChannelFormatDesc<float> {
+        static cudaChannelFormatDesc get() { return {32,0,0,0,cudaChannelFormatKindFloat}; }
+    };
+
     template <> struct ChannelFormatDesc<float1> { 
         static cudaChannelFormatDesc get() { return {32,0,0,0,cudaChannelFormatKindFloat}; }
     };
@@ -1015,7 +1476,7 @@ namespace fake
 
 // device code compiled to IR for a GPU backend: from its runtime (result:
 // 4 floats)
-extern "C" void fakeOwlSampleTexture(fake::TextureHandle obj, unsigned dims,
+extern "C" void fakeOwlSampleTexture(uint64_t obj, unsigned dims,
                                      float tcx, float tcy, float tcz, float* result);
 
 namespace fake
@@ -1055,12 +1516,52 @@ namespace fake
     void sampleTexture3D(float& result, TextureHandle obj, float tcx, float tcy, float tcz);
     void sampleTexture3D(float4& result, TextureHandle obj, float tcx, float tcy, float tcz);
 #endif
+
+    // tex1D<float>() and tex2D<float>(): the first channel
+    inline void sampleTexture1D(float& result, TextureHandle obj, float tcx)
+    {
+        float4 v;
+        sampleTexture1D(v, obj, tcx);
+        result = v.x;
+    }
+
+    inline void sampleTexture2D(float& result, TextureHandle obj, float tcx, float tcy)
+    {
+        float4 v;
+        sampleTexture2D(v, obj, tcx, tcy);
+        result = v.x;
+    }
 } // fake
 
 template <typename T>
 cudaChannelFormatDesc cudaCreateChannelDesc()
 {
     return fake::ChannelFormatDesc<T>::get();
+}
+
+inline cudaChannelFormatDesc cudaCreateChannelDesc(int x, int y, int z, int w, cudaChannelFormatKind f)
+{
+    return { x, y, z, w, f };
+}
+
+inline cudaChannelFormatDesc cudaCreateChannelDescHalf()
+{
+    return { 16, 0, 0, 0, cudaChannelFormatKindFloat };
+}
+
+inline cudaChannelFormatDesc cudaCreateChannelDescHalf1()
+{
+    return { 16, 0, 0, 0, cudaChannelFormatKindFloat };
+}
+
+inline cudaChannelFormatDesc cudaCreateChannelDescHalf2()
+{
+    return { 16, 16, 0, 0, cudaChannelFormatKindFloat };
+}
+
+inline cudaChannelFormatDesc cudaCreateChannelDescHalf4()
+{
+    return { 16, 16, 16, 16, cudaChannelFormatKindFloat };
 }
 
 cudaError_t cudaDestroyTextureObject(cudaTextureObject_t texObject);
@@ -1070,6 +1571,16 @@ cudaError_t cudaMallocArray(cudaArray_t* array,
                             size_t width,
                             size_t height = 0,
                             unsigned flags = 0);
+
+cudaError_t cudaMalloc3DArray(cudaArray_t* array,
+                              const cudaChannelFormatDesc* desc,
+                              cudaExtent extent,
+                              unsigned flags = 0);
+
+cudaError_t cudaFreeArray(cudaArray_t array);
+
+// (from memory to an array)
+cudaError_t cudaMemcpy3D(const cudaMemcpy3DParms* p);
 
 cudaError_t cudaMemcpy2DToArray(cudaArray_t dst,
                                 size_t wOffset,

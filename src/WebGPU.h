@@ -34,6 +34,11 @@ namespace fake
             return h;
         }
 
+        // Runs a kernel (KernelModules.cpp) of a kernel module: its WGSL, and
+        // the kernel's entry point in it, as fake_owl_wgsl names them
+        void launchKernel(const char* wgsl, const char* symbol, const unsigned* grid, const unsigned* block,
+                          const void* args, unsigned size);
+
         void launch(Module* module, RayGen* rayGen, int w, int h, Params* params);
     } // webgpu
 } // fake

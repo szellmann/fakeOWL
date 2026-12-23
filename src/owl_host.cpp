@@ -100,6 +100,31 @@ owlLaunch2D(OWLRayGen rayGen,
     rg->launch(dims_x, dims_y, (Params*)params);
 }
 
+// Asynchronous launches have completed when they return
+
+OWL_API void
+owlAsyncLaunch2D(OWLRayGen rayGen,
+                 int       dims_x,
+                 int       dims_y,
+                 OWLParams params)
+{
+    owlLaunch2D(rayGen, dims_x, dims_y, params);
+}
+
+OWL_API void
+owlLaunchSync(OWLParams params)
+{
+    (void)params;
+}
+
+OWL_API cudaStream_t
+owlParamsGetCudaStream(OWLParams params,
+                       int       deviceID)
+{
+    (void)params; (void)deviceID;
+    return 0;
+}
+
 OWL_API OWLRayGen
 owlRayGenCreate(OWLContext        context,
                 OWLModule         module,
@@ -204,7 +229,7 @@ owlDeviceBufferCreate(OWLContext  context,
                       const void *init)
 {
     Context* ctx = (Context*)context;
-    return (OWLBuffer)ctx->createBuffer(Buffer::BtHostBuffer, type, count, init);
+    return (OWLBuffer)ctx->createBuffer(Buffer::BtDeviceBuffer, type, count, init);
 }
 
 OWL_API OWLBuffer
@@ -495,6 +520,22 @@ owlInstanceGroupSetTransform(OWLGroup group,
 {
     InstanceGroup* ig = (InstanceGroup*)group;
     ig->setTransform(whichChild, floats, matrixFormat);
+}
+
+OWL_API void
+owlInstanceGroupSetTransforms(OWLGroup group,
+                              uint32_t timeStep,
+                              const float *floatsForThisStimeStep,
+                              OWLMatrixFormat matrixFormat)
+{
+    if (timeStep != 0) {
+        FAKE_LOG(fake::logging::Level::Warning)
+            << "owlInstanceGroupSetTransforms: motion blur is not supported, ignoring time step " << timeStep;
+        return;
+    }
+
+    InstanceGroup* ig = (InstanceGroup*)group;
+    ig->setTransforms(floatsForThisStimeStep, matrixFormat);
 }
 
 OWL_API void owlGroupBuildAccel(OWLGroup group, OWLParams params)

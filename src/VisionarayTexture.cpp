@@ -4,7 +4,6 @@
 #include "VisionarayTexture.h" // keep on top!
 
 #include <memory>
-#include <vector>
 
 #include <owl/owl_host.h>
 #include <fake/cuda.h>
@@ -156,67 +155,6 @@ namespace visionaray
         const void* acc = nullptr;
     };
 
-    inline tex_address_mode mapAddressMode(cudaTextureAddressMode mode)
-    {
-        if (mode==cudaAddressModeWrap)
-            return Wrap;
-        else if (mode==cudaAddressModeMirror)
-            return Mirror;
-        else if (mode==cudaAddressModeClamp)
-            return Clamp;
-        else
-            return Border;
-    }
-
-    inline tex_filter_mode mapFilterMode(cudaTextureFilterMode mode)
-    {
-        if (mode==cudaFilterModePoint)
-            return Nearest;
-        else
-            return Linear;
-    }
-
-    template <typename T>
-    void prepareTexture(texture<T,1>& tex, const cudaTextureDesc& desc)
-    {
-        tex.set_address_mode(0,mapAddressMode(desc.addressMode[0]));
-        tex.set_filter_mode(mapFilterMode(desc.filterMode));
-        tex.set_normalized_coords(desc.normalizedCoords);
-        tex.set_color_space(desc.sRGB ? sRGB : RGB);
-    }
-
-    template <typename T, unsigned Dim>
-    class ArrayStorage : public fake::ArrayStorage
-    {
-    public:
-        template <typename... Size>
-        explicit ArrayStorage(Size... size)
-            : tex(size...)
-        {
-        }
-
-        char* data() override
-        {
-            return (char*)tex.data();
-        }
-
-        const void* createAccessor(const cudaTextureDesc& desc) override
-        {
-            // As before: whatever the element type and dimensionality,
-            // texture objects view the array as a 1D float4 texture
-            texture<vec4,1>& t = *reinterpret_cast<texture<vec4,1>*>(&tex);
-
-            prepareTexture(t,desc);
-
-            accessors.emplace_back(new texture_ref<vec4,1>(t));
-
-            return accessors.back().get();
-        }
-
-    private:
-        texture<T,Dim> tex;
-        std::vector<std::unique_ptr<texture_ref<vec4,1>>> accessors;
-    };
 } // visionaray
 
 namespace fake
@@ -282,42 +220,19 @@ namespace fake
         return storage;
     }
 
-    std::unique_ptr<ArrayStorage> createArrayStorage(
-            unsigned numFloatChannels,
-            size_t   width,
-            size_t   height)
+    std::unique_ptr<ArrayStorage> createArrayStorage(const cudaChannelFormatDesc& format, size_t width,
+                                                     size_t height, size_t depth)
     {
-        using namespace visionaray;
-
-        unsigned dims = height <= 1 ? 1 : 2;
-
-        // 1D
-        if (numFloatChannels == 1 && dims == 1)
-            return std::make_unique<visionaray::ArrayStorage<float,1>>(width);
-        else if (numFloatChannels == 2 && dims == 1)
-            return std::make_unique<visionaray::ArrayStorage<vec2,1>>(width);
-        else if (numFloatChannels == 3 && dims == 1)
-            return std::make_unique<visionaray::ArrayStorage<vec3,1>>(width);
-        else if (numFloatChannels == 4 && dims == 1)
-            return std::make_unique<visionaray::ArrayStorage<vec4,1>>(width);
-
-        // 2D
-        else if (numFloatChannels == 1 && dims == 2)
-            return std::make_unique<visionaray::ArrayStorage<float,2>>(width,height);
-        else if (numFloatChannels == 2 && dims == 2)
-            return std::make_unique<visionaray::ArrayStorage<vec2,2>>(width,height);
-        else if (numFloatChannels == 3 && dims == 2)
-            return std::make_unique<visionaray::ArrayStorage<vec3,2>>(width,height);
-        else if (numFloatChannels == 4 && dims == 2)
-            return std::make_unique<visionaray::ArrayStorage<vec4,2>>(width,height);
-
-        return nullptr;
+        return createSampledArrayStorage(format, width, height, depth);
     }
 
     //--- CUDA texture interface --------------------------
 
     void sampleTexture1D(float4& result, cudaTextureObject_t obj, float tcx)
     {
+        if (sampleArrayTexture(result, obj, tcx, 0.f, 0.f))
+            return;
+
         Texture::Reference* texture = (Texture::Reference*)obj;
 
         if (texture == nullptr)
@@ -350,6 +265,9 @@ namespace fake
 
     void sampleTexture2D(float4& result, cudaTextureObject_t obj, float tcx, float tcy)
     {
+        if (sampleArrayTexture(result, obj, tcx, tcy, 0.f))
+            return;
+
         Texture::Reference* texture = (Texture::Reference*)obj;
 
         if (texture == nullptr)
@@ -382,6 +300,13 @@ namespace fake
 
     void sampleTexture3D(float& result, cudaTextureObject_t obj, float tcx, float tcy, float tcz)
     {
+        float4 v;
+        if (sampleArrayTexture(v, obj, tcx, tcy, tcz))
+        {
+            result = v.x;
+            return;
+        }
+
         Texture::Reference* texture = (Texture::Reference*)obj;
 
         if (texture == nullptr)
@@ -406,6 +331,16 @@ namespace fake
 
             result = visionaray::tex3D(ref, visionaray::vec3(tcx, tcy, tcz));
         }
+    }
+
+    void sampleTexture3D(float4& result, cudaTextureObject_t obj, float tcx, float tcy, float tcz)
+    {
+        if (sampleArrayTexture(result, obj, tcx, tcy, tcz))
+            return;
+
+        // (OWL's 3D textures have one channel here)
+        result = { 0.f, 0.f, 0.f, 1.f };
+        sampleTexture3D(result.x, obj, tcx, tcy, tcz);
     }
 
 } // fake

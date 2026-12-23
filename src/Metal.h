@@ -34,5 +34,10 @@ namespace fake
         }
 
         void launch(Module* module, RayGen* rayGen, int w, int h, Params* params);
+
+        // Runs a kernel (symbol: of its entry point, see fake::KernelEntry)
+        // of the metallib at path; args: as laid out by fake::KernelArgs
+        void launchKernel(const char* path, const char* symbol, const unsigned* grid, const unsigned* block,
+                          const void* args, unsigned size);
     } // metal
 } // fake
