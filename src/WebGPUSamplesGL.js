@@ -17,3 +17,17 @@ if (typeof WebGLRenderingContext !== 'undefined') {
     return result;
   };
 }
+
+// A desktop window shows its frame buffer's colors whatever its alpha, while
+// browsers composite a WebGL canvas with its alpha: samples that write 0
+// there (int06's make_rgba(vec4f(color, 0.f))) would show the page behind
+// it. Their contexts are made without alpha, as windows are.
+if (typeof HTMLCanvasElement !== 'undefined') {
+  const getContext = HTMLCanvasElement.prototype.getContext;
+  HTMLCanvasElement.prototype.getContext = function(type, attributes) {
+    if (type === 'webgl' || type === 'experimental-webgl' || type === 'webgl2')
+      attributes = Object.assign({}, attributes, { alpha: false });
+    return getContext.call(this, type, attributes);
+  };
+}
+
