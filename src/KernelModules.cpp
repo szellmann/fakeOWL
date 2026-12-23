@@ -6,7 +6,6 @@
 
 #include <cstdlib>
 #include <cstring>
-#include <cxxabi.h>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -15,6 +14,7 @@
 #ifdef _MSC_VER
 #include "dlfcn_win32_compat.h"
 #else
+#include <cxxabi.h>
 #include <dlfcn.h>
 #endif
 
@@ -63,10 +63,14 @@ namespace fake
         // "fake::KernelTag<&(void ns::kernel<int>(int))>" -> "void ns::kernel<int>(int)"
         std::string kernelName(const char* typeName)
         {
+#ifdef _MSC_VER
+            std::string s(typeName); // (MSVC's are not mangled)
+#else
             int status = 0;
             char* demangled = abi::__cxa_demangle(typeName, nullptr, nullptr, &status);
             std::string s(demangled != nullptr ? demangled : typeName);
             free(demangled);
+#endif
 
             size_t first = s.find("<&");
             size_t last = s.rfind('>');

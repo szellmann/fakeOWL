@@ -8,6 +8,7 @@
 
 #define RTLD_LAZY    -1
 #define RTLD_NOW     -1
+#define RTLD_LOCAL   0
 
 inline void *dlopen(const char *fn, int flags)
 { return (void *)LoadLibraryA(fn); }
