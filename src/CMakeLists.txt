@@ -111,6 +111,8 @@ elseif (FAKE_OWL_BACKEND STREQUAL "metal")
     set(BACKEND_SOURCES
         Metal.mm
     )
+    # (ARC releases the Metal objects)
+    set_source_files_properties(Metal.mm PROPERTIES COMPILE_OPTIONS -fobjc-arc)
     set(BACKEND_DEFINITIONS FAKE_OWL_BACKEND_METAL)
     set(BACKEND_LIBRARIES "-framework Metal" "-framework Foundation")
 

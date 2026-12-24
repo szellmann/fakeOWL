@@ -1538,12 +1538,12 @@ namespace fake
                     pipeline = cmp->pipeline;
                 else if (flags != 0)
                 {
-                    id<MTLComputePipelineState>& p = md->pipelines[flags];
-                    if (p == nil)
-                        p = makePipeline(md->library, @"fakeOwlLaunch", flags, md->path);
-                    if (p == nil)
+                    pipeline = md->pipelines[flags];
+                    if (pipeline == nil)
+                        pipeline = md->pipelines[flags]
+                                = makePipeline(md->library, @"fakeOwlLaunch", flags, md->path);
+                    if (pipeline == nil)
                         return;
-                    pipeline = p;
                 }
                 [encoder setComputePipelineState:pipeline];
                 [encoder setBuffer:buffer offset:launchOffset atIndex:0];
