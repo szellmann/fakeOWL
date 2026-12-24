@@ -451,7 +451,9 @@ namespace fake
                 return false;
             }
 
-            id<MTLAccelerationStructure> buildAccel(MTLAccelerationStructureDescriptor* desc)
+            // compact: takes another command buffer, but the accel only needs
+            // about half the memory
+            id<MTLAccelerationStructure> buildAccel(MTLAccelerationStructureDescriptor* desc, bool compact = false)
             {
                 MTLAccelerationStructureSizes sizes = [device() accelerationStructureSizesWithDescriptor:desc];
                 id<MTLAccelerationStructure> accel = [device() newAccelerationStructureWithSize:sizes.accelerationStructureSize];
@@ -460,8 +462,30 @@ namespace fake
                 id<MTLCommandBuffer> commands = [queue() commandBuffer];
                 id<MTLAccelerationStructureCommandEncoder> encoder = [commands accelerationStructureCommandEncoder];
                 [encoder buildAccelerationStructure:accel descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
+                id<MTLBuffer> size = nil;
+                if (compact)
+                {
+                    size = [device() newBufferWithLength:sizeof(uint64_t) options:MTLResourceStorageModeShared];
+                    [encoder writeCompactedAccelerationStructureSize:accel
+                                                            toBuffer:size
+                                                              offset:0
+                                                        sizeDataType:MTLDataTypeULong];
+                }
                 [encoder endEncoding];
-                return waitFor(commands, "acceleration structure build") ? accel : nil;
+                if (!waitFor(commands, "acceleration structure build"))
+                    return nil;
+                if (!compact)
+                    return accel;
+
+                id<MTLAccelerationStructure> compacted
+                        = [device() newAccelerationStructureWithSize:*(const uint64_t*)size.contents];
+                if (compacted == nil)
+                    return accel;
+                commands = [queue() commandBuffer];
+                encoder = [commands accelerationStructureCommandEncoder];
+                [encoder copyAndCompactAccelerationStructure:accel toAccelerationStructure:compacted];
+                [encoder endEncoding];
+                return waitFor(commands, "acceleration structure compaction") ? compacted : accel;
             }
 
             // An instance accel over the given primitive accels
@@ -571,6 +595,17 @@ namespace fake
 
             void build() override
             {
+                build(true);
+            }
+
+            // (rebuilds; not compacted, as refits may happen every frame)
+            void refit() override
+            {
+                build(false);
+            }
+
+            void build(bool compact)
+            {
                 @autoreleasepool
                 {
                     primitive = nil;
@@ -578,18 +613,13 @@ namespace fake
                     instanced.clear();
                     if (kind == TkGeoms && !geoms.empty())
                     {
-                        primitive = user ? buildUserGeoms() : buildTriangles();
+                        primitive = user ? buildUserGeoms(compact) : buildTriangles(compact);
                         if (primitive != nil)
                             top = buildInstances(@[ primitive ], { instance(nullptr, 0) });
                     }
                     else if (kind == TkInstances && !children.empty())
                         buildInstanceGroup();
                 }
-            }
-
-            void refit() override
-            {
-                build();
             }
 
             // The accel of child i of an instance group if it can be
@@ -644,7 +674,7 @@ namespace fake
                 transforms.clear();
             }
 
-            id<MTLAccelerationStructure> buildTriangles()
+            id<MTLAccelerationStructure> buildTriangles(bool compact)
             {
                 // Vertices and indices are copied, as OWL buffers have
                 // arbitrary offsets and strides
@@ -689,11 +719,11 @@ namespace fake
 
                 MTLPrimitiveAccelerationStructureDescriptor* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
                 desc.geometryDescriptors = descriptors;
-                return buildAccel(desc);
+                return buildAccel(desc, compact);
             }
 
             // Bounding boxes come from the bounds programs, run on the GPU
-            id<MTLAccelerationStructure> buildUserGeoms()
+            id<MTLAccelerationStructure> buildUserGeoms(bool compact)
             {
                 GpuData data;
                 data.heap = Heap::get().update();
@@ -747,7 +777,7 @@ namespace fake
 
                 MTLPrimitiveAccelerationStructureDescriptor* desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
                 desc.geometryDescriptors = descriptors;
-                return buildAccel(desc);
+                return buildAccel(desc, compact);
             }
 
             void buildInstanceGroup()
