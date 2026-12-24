@@ -43,7 +43,7 @@ namespace fake
             const void* texels = nullptr;
             int size[3] = { 1, 1, 1 };
             bool linear = false;
-            AddressMode addressMode = AddressMode::Clamp;
+            AddressMode addressMode[3] = { AddressMode::Clamp, AddressMode::Clamp, AddressMode::Clamp };
             bool sRGB = false;
             bool valid = false;
         };
@@ -153,7 +153,7 @@ namespace fake
             {
                 int lo[3] = { 0, 0, 0 };
                 for (int d = 0; d < Dim; ++d)
-                    lo[d] = (int)(remap(coord[d], N[d], acc.addressMode) * Nf[d]);
+                    lo[d] = (int)(remap(coord[d], N[d], acc.addressMode[d]) * Nf[d]);
 
                 return fetch<T, C>(acc, index(lo[0], lo[1], lo[2]));
             }
@@ -162,8 +162,8 @@ namespace fake
             float w[3] = { 0.f, 0.f, 0.f };
             for (int d = 0; d < Dim; ++d)
             {
-                float c1 = remap(coord[d] - 0.5f / Nf[d], N[d], acc.addressMode);
-                float c2 = remap(coord[d] + 0.5f / Nf[d], N[d], acc.addressMode);
+                float c1 = remap(coord[d] - 0.5f / Nf[d], N[d], acc.addressMode[d]);
+                float c2 = remap(coord[d] + 0.5f / Nf[d], N[d], acc.addressMode[d]);
                 lo[d] = std::min((int)(c1 * Nf[d]), N[d] - 1);
                 hi[d] = std::min((int)(c2 * Nf[d]), N[d] - 1);
                 w[d] = Dim == 1 ? weightScalar(c1, Nf[d], lo[d]) : weightVector(c1, Nf[d], lo[d]);
@@ -255,7 +255,7 @@ namespace fake
         static std::shared_ptr<TextureStorage> createStorage(
                 OWLTexelFormat texelFormat, int dims, const uint32_t* size,
                 const void* texels, OWLTextureFilterMode filterMode,
-                OWLTextureAddressMode addressMode, OWLTextureColorSpace colorSpace)
+                const OWLTextureAddressMode* addressModes, OWLTextureColorSpace colorSpace)
         {
             auto storage = std::make_shared<TextureStorage>();
             Accessor& acc = storage->acc;
@@ -290,6 +290,7 @@ namespace fake
             for (int d = 0; d < dims; ++d)
             {
                 acc.size[d] = (int)size[d];
+                acc.addressMode[d] = toAddressMode(addressModes[d]);
                 numTexels *= size[d];
             }
 
@@ -300,7 +301,6 @@ namespace fake
 
             acc.texels = storage->texels.data();
             acc.linear = filterMode != OWL_TEXTURE_NEAREST;
-            acc.addressMode = toAddressMode(addressMode);
             acc.sRGB = colorSpace != OWL_COLOR_SPACE_LINEAR;
             acc.valid = true;
 
@@ -328,13 +328,15 @@ namespace fake
             uint32_t               size_y,
             const void            *texels,
             OWLTextureFilterMode   filterMode,
-            OWLTextureAddressMode  addressMode,
+            OWLTextureAddressMode  addressMode_x,
+            OWLTextureAddressMode  addressMode_y,
             OWLTextureColorSpace   colorSpace,
             uint32_t               /*linePitchInBytes*/)
     {
         uint32_t size[2] = { size_x, size_y };
+        OWLTextureAddressMode addressModes[2] = { addressMode_x, addressMode_y };
         return embree::createStorage(texelFormat, 2, size, texels,
-                                     filterMode, addressMode, colorSpace);
+                                     filterMode, addressModes, colorSpace);
     }
 
     std::shared_ptr<TextureStorage> createTextureStorage(
@@ -349,8 +351,9 @@ namespace fake
             uint32_t               /*linePitchInBytes*/)
     {
         uint32_t size[3] = { size_x, size_y, size_z };
+        OWLTextureAddressMode addressModes[3] = { addressMode, addressMode, addressMode };
         return embree::createStorage(texelFormat, 3, size, texels,
-                                     filterMode, addressMode, colorSpace);
+                                     filterMode, addressModes, colorSpace);
     }
 
     std::unique_ptr<ArrayStorage> createArrayStorage(const cudaChannelFormatDesc& format, size_t width,

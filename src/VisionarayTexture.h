@@ -19,7 +19,8 @@ namespace visionaray
                 uint32_t               size_y,
                 const void            *texels,
                 OWLTextureFilterMode   filterMode,
-                OWLTextureAddressMode  addressMode,
+                OWLTextureAddressMode  addressMode_x,
+                OWLTextureAddressMode  addressMode_y,
                 OWLTextureColorSpace   colorSpace,
                 uint32_t               linePitchInBytes);
         Texture(OWLTexelFormat         texelFormat,
@@ -38,7 +39,8 @@ namespace visionaray
                    uint32_t               size_y,
                    const void            *texels,
                    OWLTextureFilterMode   filterMode,
-                   OWLTextureAddressMode  addressMode,
+                   OWLTextureAddressMode  addressMode_x,
+                   OWLTextureAddressMode  addressMode_y,
                    OWLTextureColorSpace   colorSpace,
                    uint32_t               linePitchInBytes);
 

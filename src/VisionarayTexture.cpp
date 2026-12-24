@@ -48,13 +48,14 @@ namespace visionaray
                      uint32_t               size_y,
                      const void            *texels,
                      OWLTextureFilterMode   filterMode,
-                     OWLTextureAddressMode  addressMode,
+                     OWLTextureAddressMode  addressMode_x,
+                     OWLTextureAddressMode  addressMode_y,
                      OWLTextureColorSpace   colorSpace,
                      uint32_t               linePitchInBytes)
     {
         reset(texelFormat, size_x, size_y, texels,
-              filterMode, addressMode, colorSpace,
-              linePitchInBytes);
+              filterMode, addressMode_x, addressMode_y,
+              colorSpace, linePitchInBytes);
     }
 
     Texture::Texture(OWLTexelFormat         texelFormat,
@@ -81,14 +82,16 @@ namespace visionaray
                         uint32_t               size_y,
                         const void            *texels,
                         OWLTextureFilterMode   filterMode,
-                        OWLTextureAddressMode  addressMode,
+                        OWLTextureAddressMode  addressMode_x,
+                        OWLTextureAddressMode  addressMode_y,
                         OWLTextureColorSpace   colorSpace,
                         uint32_t               linePitchInBytes) // TODO: mind this!!
     {
         if (texelFormat == OWL_TEXEL_FORMAT_RGBA8)
         {
             asRGBA8_2D.data = std::make_shared<texture<vector<4, unorm<8>>, 2>>(size_x, size_y);
-            asRGBA8_2D.data->set_address_mode(cast(addressMode));
+            asRGBA8_2D.data->set_address_mode(0, cast(addressMode_x));
+            asRGBA8_2D.data->set_address_mode(1, cast(addressMode_y));
             asRGBA8_2D.data->set_filter_mode(cast(filterMode));
             asRGBA8_2D.data->set_color_space(cast(colorSpace));
             asRGBA8_2D.data->reset((const vector<4, unorm<8>>*)texels);
@@ -97,7 +100,8 @@ namespace visionaray
         else if (texelFormat == OWL_TEXEL_FORMAT_RGBA32F)
         {
             asRGBA32F_2D.data = std::make_shared<texture<vector<4, float>, 2>>(size_x, size_y);
-            asRGBA32F_2D.data->set_address_mode(cast(addressMode));
+            asRGBA32F_2D.data->set_address_mode(0, cast(addressMode_x));
+            asRGBA32F_2D.data->set_address_mode(1, cast(addressMode_y));
             asRGBA32F_2D.data->set_filter_mode(cast(filterMode));
             asRGBA32F_2D.data->set_color_space(cast(colorSpace));
             asRGBA32F_2D.data->reset((const vector<4, float>*)texels);
@@ -165,7 +169,8 @@ namespace fake
             uint32_t               size_y,
             const void            *texels,
             OWLTextureFilterMode   filterMode,
-            OWLTextureAddressMode  addressMode,
+            OWLTextureAddressMode  addressMode_x,
+            OWLTextureAddressMode  addressMode_y,
             OWLTextureColorSpace   colorSpace,
             uint32_t               linePitchInBytes)
     {
@@ -174,8 +179,8 @@ namespace fake
         visionaray::Texture& vtex = storage->tex;
 
         vtex.reset(texelFormat, size_x, size_y, texels,
-                   filterMode, addressMode, colorSpace,
-                   linePitchInBytes);
+                   filterMode, addressMode_x, addressMode_y,
+                   colorSpace, linePitchInBytes);
 
         if (vtex.asRGBA8_2D.data != nullptr)
         {

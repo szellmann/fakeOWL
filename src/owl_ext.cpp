@@ -46,10 +46,7 @@ owlTexture3DCreateEXT(OWLContext context,
 OWL_API void
 owlTextureReleaseEXT(OWLTexture texture)
 {
-    Texture* tex = (Texture*)texture;
-    Context* ctx = tex->getContext();
-    ctx->releaseResource(tex);
-    texture = nullptr;
+    owlTexture2DDestroy(texture);
 }
 
 OWL_API void

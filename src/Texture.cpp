@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <cstddef>
+#include <vector>
 
+#include "Logging.h"
 #include "Memory.h"
 #include "Texture.h"
 
@@ -13,12 +15,13 @@ namespace fake
                      uint32_t               size_y,
                      const void            *texels,
                      OWLTextureFilterMode   filterMode,
-                     OWLTextureAddressMode  addressMode,
+                     OWLTextureAddressMode  addressMode_x,
+                     OWLTextureAddressMode  addressMode_y,
                      OWLTextureColorSpace   colorSpace,
                      uint32_t               linePitchInBytes)
         : storage(createTextureStorage(texelFormat, size_x, size_y, texels,
-                                       filterMode, addressMode, colorSpace,
-                                       linePitchInBytes))
+                                       filterMode, addressMode_x, addressMode_y,
+                                       colorSpace, linePitchInBytes))
         , texelFormat(texelFormat)
     {
         accessor = storage->accessor();
@@ -47,6 +50,7 @@ namespace fake
 
     Texture::~Texture()
     {
+        unregisterTexture(textureHandle);
     }
 
     Texture::Reference Texture::ref()
@@ -58,16 +62,45 @@ namespace fake
 
 namespace fake
 {
-    static Texture::Reference textures[1<<16];
+    static constexpr std::size_t MaxTextures = 1 << 16;
+    static Texture::Reference textures[MaxTextures];
     static std::size_t numTextures = 0;
+    // Entries of destroyed textures, for reuse
+    static std::vector<std::size_t> freeTextures;
 
     TextureHandle registerTexture(Texture::Reference tex)
     {
-        std::size_t i = numTextures++;
+        std::size_t i;
+        if (!freeTextures.empty())
+        {
+            i = freeTextures.back();
+            freeTextures.pop_back();
+        }
+        else if (numTextures < MaxTextures)
+        {
+            i = numTextures++;
+        }
+        else
+        {
+            FAKE_LOG(fake::logging::Level::Error) << "Too many textures (more than " << MaxTextures << ")";
+            return 0;
+        }
+
         textures[i] = tex;
         fakeOwlMemoryChanged(&textures[i], sizeof(textures[i]));
         // Reinterpret pointer as handle
         return (TextureHandle)&textures[i];
+    }
+
+    void unregisterTexture(TextureHandle handle)
+    {
+        if (handle == 0)
+            return;
+
+        Texture::Reference* tex = (Texture::Reference*)handle;
+        tex->accessor = nullptr;
+        fakeOwlMemoryChanged(tex, sizeof(*tex));
+        freeTextures.push_back(tex - textures);
     }
 
     Texture::Reference* getTextureList()

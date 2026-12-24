@@ -1021,7 +1021,7 @@ namespace fake
 
         std::shared_ptr<fake::TextureStorage> createTextureStorage(
                 OWLTexelFormat texelFormat, uint32_t dims, uint32_t w, uint32_t h, uint32_t d,
-                const void* texels, OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
+                const void* texels, OWLTextureFilterMode filterMode, const OWLTextureAddressMode* addressModes,
                 OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
         {
             MTLPixelFormat format;
@@ -1056,8 +1056,9 @@ namespace fake
             auto storage = std::make_shared<TextureStorage>();
             size_t bytesPerRow = linePitchInBytes != 0 ? linePitchInBytes : w * texelSize;
             storage->acc.texture = makeTexture(format, dims, w, h, d, texels, bytesPerRow);
-            int mode = cudaAddressMode(addressMode);
-            int modes[3] = { mode, mode, mode };
+            int modes[3];
+            for (int i = 0; i < 3; ++i)
+                modes[i] = cudaAddressMode(addressModes[i]);
             storage->acc.sampler = makeSampler(filterMode == OWL_TEXTURE_LINEAR, modes, true, floatTexels);
             storage->acc.dims = dims;
             return storage;
@@ -1778,11 +1779,12 @@ namespace fake
 
     std::shared_ptr<TextureStorage> createTextureStorage(
             OWLTexelFormat texelFormat, uint32_t size_x, uint32_t size_y, const void* texels,
-            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
-            OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
+            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode_x,
+            OWLTextureAddressMode addressMode_y, OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
     {
+        OWLTextureAddressMode addressModes[3] = { addressMode_x, addressMode_y, addressMode_y };
         return metal::createTextureStorage(texelFormat, 2, size_x, size_y, 1, texels,
-                                           filterMode, addressMode, colorSpace, linePitchInBytes);
+                                           filterMode, addressModes, colorSpace, linePitchInBytes);
     }
 
     std::shared_ptr<TextureStorage> createTextureStorage(
@@ -1790,8 +1792,9 @@ namespace fake
             OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
             OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
     {
+        OWLTextureAddressMode addressModes[3] = { addressMode, addressMode, addressMode };
         return metal::createTextureStorage(texelFormat, 3, size_x, size_y, size_z, texels,
-                                           filterMode, addressMode, colorSpace, linePitchInBytes);
+                                           filterMode, addressModes, colorSpace, linePitchInBytes);
     }
 
     std::unique_ptr<ArrayStorage> createArrayStorage(const cudaChannelFormatDesc& format, size_t width,

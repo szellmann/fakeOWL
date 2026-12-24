@@ -1380,7 +1380,7 @@ namespace fake
 
         static std::shared_ptr<fake::TextureStorage> createTextureStorage(
                 OWLTexelFormat texelFormat, uint32_t dims, uint32_t w, uint32_t h, uint32_t d, const void* texels,
-                OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode,
+                OWLTextureFilterMode filterMode, const OWLTextureAddressMode* addressModes,
                 OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
         {
             auto storage = std::make_shared<TextureStorage>();
@@ -1425,7 +1425,7 @@ namespace fake
             t.normalized = 1;
             t.srgb = colorSpace == OWL_COLOR_SPACE_SRGB;
             for (int i = 0; i < 3; ++i)
-                t.addressMode[i] = uint32_t(cudaAddressMode(addressMode));
+                t.addressMode[i] = uint32_t(cudaAddressMode(addressModes[i]));
 
             size_t srcPitch = linePitchInBytes != 0 ? linePitchInBytes : t.rowPitch;
             storage->texels.resize(size_t(t.rowPitch) * h * d);
@@ -1448,10 +1448,11 @@ namespace fake
 
     std::shared_ptr<TextureStorage> createTextureStorage(
             OWLTexelFormat texelFormat, uint32_t size_x, uint32_t size_y, const void* texels,
-            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode, OWLTextureColorSpace colorSpace,
-            uint32_t linePitchInBytes)
+            OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode_x, OWLTextureAddressMode addressMode_y,
+            OWLTextureColorSpace colorSpace, uint32_t linePitchInBytes)
     {
-        return webgpu::createTextureStorage(texelFormat, 2, size_x, size_y, 1, texels, filterMode, addressMode,
+        OWLTextureAddressMode addressModes[3] = { addressMode_x, addressMode_y, addressMode_y };
+        return webgpu::createTextureStorage(texelFormat, 2, size_x, size_y, 1, texels, filterMode, addressModes,
                                             colorSpace, linePitchInBytes);
     }
 
@@ -1460,7 +1461,8 @@ namespace fake
             OWLTextureFilterMode filterMode, OWLTextureAddressMode addressMode, OWLTextureColorSpace colorSpace,
             uint32_t linePitchInBytes)
     {
-        return webgpu::createTextureStorage(texelFormat, 3, size_x, size_y, size_z, texels, filterMode, addressMode,
+        OWLTextureAddressMode addressModes[3] = { addressMode, addressMode, addressMode };
+        return webgpu::createTextureStorage(texelFormat, 3, size_x, size_y, size_z, texels, filterMode, addressModes,
                                             colorSpace, linePitchInBytes);
     }
 

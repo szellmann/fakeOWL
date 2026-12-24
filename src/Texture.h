@@ -30,7 +30,8 @@ namespace fake
                 uint32_t               size_y,
                 const void            *texels,
                 OWLTextureFilterMode   filterMode,
-                OWLTextureAddressMode  addressMode,
+                OWLTextureAddressMode  addressMode_x,
+                OWLTextureAddressMode  addressMode_y,
                 OWLTextureColorSpace   colorSpace,
                 uint32_t               linePitchInBytes);
 
@@ -48,7 +49,7 @@ namespace fake
 
         Reference ref();
 
-        TextureHandle textureHandle;
+        TextureHandle textureHandle = 0;
         const void* accessor;
 
     private:
@@ -61,6 +62,9 @@ namespace fake
 namespace fake
 {
     TextureHandle registerTexture(Texture::Reference tex);
+
+    // The handle may be reused by textures created later
+    void unregisterTexture(TextureHandle handle);
 
     Texture::Reference& getTexture(TextureHandle handle);
 

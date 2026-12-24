@@ -60,6 +60,7 @@ struct cudaArray
 
 cudaError_t cudaDestroyTextureObject(cudaTextureObject_t texObject)
 {
+    fake::unregisterTexture(texObject);
     return cudaSuccess;
 }
 

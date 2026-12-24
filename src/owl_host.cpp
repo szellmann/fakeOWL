@@ -316,12 +316,6 @@ owlTexture2DCreate(OWLContext context,
                    OWLTextureColorSpace colorSpace,
                    uint32_t linePitchInBytes)
 {
-    if (addressMode_x != addressMode_y) {
-        FAKE_LOG(fake::logging::Level::Warning)
-            << "separate address modes for x/y not supported yet -- "
-            << "defaulting to addressMode_x for both dims";
-    }
-
     Context* ctx = (Context*)context;
     return (OWLTexture)ctx->createTexture(texelFormat,
                                           size_x,
@@ -329,8 +323,18 @@ owlTexture2DCreate(OWLContext context,
                                           texels,
                                           filterMode,
                                           addressMode_x,
+                                          addressMode_y,
                                           colorSpace,
                                           linePitchInBytes);
+}
+
+OWL_API void
+owlTexture2DDestroy(OWLTexture texture)
+{
+    if (!texture) return;
+    Texture* tex = (Texture*)texture;
+    tex->getContext()->releaseResource(tex);
+    delete tex;
 }
 
 OWL_API CUtexObject

@@ -119,18 +119,19 @@ namespace fake
                                     uint32_t               size_y,
                                     const void            *texels,
                                     OWLTextureFilterMode   filterMode,
-                                    OWLTextureAddressMode  addressMode,
+                                    OWLTextureAddressMode  addressMode_x,
+                                    OWLTextureAddressMode  addressMode_y,
                                     OWLTextureColorSpace   colorSpace,
                                     uint32_t               linePitchInBytes)
     {
         FAKE_LOG_DBG << "Creating 2D texture. Size: " << size_x << " x " << size_y
                      << ", filter mode: " << (int)filterMode
-                     << ", address mode: " << (int)addressMode
+                     << ", address modes: " << (int)addressMode_x << " x " << (int)addressMode_y
                      << ", color space: " << (int)colorSpace
                      << ", line pitch (bytes): " << linePitchInBytes;
         Texture* texture = new Texture(texelFormat, size_x, size_y, texels,
-                                       filterMode, addressMode, colorSpace,
-                                       linePitchInBytes);
+                                       filterMode, addressMode_x, addressMode_y,
+                                       colorSpace, linePitchInBytes);
         texture->resourceHandle = RegisterManagedResource((ManagedResource)texture);
         texture->setContext(this);
         resourceHandles.push_back(texture->resourceHandle);
