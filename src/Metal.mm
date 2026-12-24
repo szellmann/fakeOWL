@@ -926,7 +926,8 @@ namespace fake
         };
 
         // CUDA arrays: texels are copied into data(), and become a Metal
-        // texture when a texture object is created
+        // texture when a texture object is created. Texture objects share
+        // it if they can, and it replaces the texels in host memory
         class ArrayStorage : public fake::ArrayStorage
         {
         public:
@@ -948,6 +949,8 @@ namespace fake
 
             char* data() override
             {
+                restoreTexels();
+                texture = nil; // about to be outdated
                 return texels.data();
             }
 
@@ -956,12 +959,32 @@ namespace fake
                 size_t n = width * height * depth, bytes = format.x / 8;
                 bool isFloat = format.f == cudaChannelFormatKindFloat;
                 bool isSigned = format.f == cudaChannelFormatKindSigned;
-                const char* src = texels.data();
                 unsigned c = channels;
 
                 // Integers read as they are (not normalized): as floats
+                bool toFloat = !isFloat && (desc.readMode != cudaReadModeNormalizedFloat || bytes == 4);
+                // The texture has the same texels as the array
+                bool sameTexels = !toFloat && c != 3;
+
+                auto acc = std::make_unique<TextureAccessor>();
+                int modes[3] = { desc.addressMode[0], desc.addressMode[1], desc.addressMode[2] };
+                acc->sampler = makeSampler(desc.filterMode == cudaFilterModeLinear, modes, desc.normalizedCoords != 0,
+                                           toFloat || (isFloat && bytes == 4));
+                acc->dims = dims;
+                accessors.push_back(std::move(acc));
+                TextureAccessor* result = accessors.back().get();
+
+                if (sameTexels && texture != nil && bool(desc.sRGB) == textureSRGB)
+                {
+                    result->texture = texture;
+                    return result;
+                }
+
+                restoreTexels();
+                const char* src = texels.data();
+
                 std::vector<float> floats;
-                if (!isFloat && (desc.readMode != cudaReadModeNormalizedFloat || bytes == 4))
+                if (toFloat)
                 {
                     floats.resize(n * c);
                     for (size_t i = 0; i < n * c; ++i)
@@ -999,23 +1022,45 @@ namespace fake
                         : bytes == 2 ? (isSigned ? snorm16[k] : unorm16[k])
                         : isSigned ? snorm8[k] : desc.sRGB ? srgb8[k] : unorm8[k];
 
-                auto acc = std::make_unique<TextureAccessor>();
-                acc->texture = makeTexture(pixelFormat, dims == 3 ? 3 : 2, uint32_t(width), uint32_t(height),
-                                           uint32_t(depth), src, width * c * bytes);
-                int modes[3] = { desc.addressMode[0], desc.addressMode[1], desc.addressMode[2] };
-                acc->sampler = makeSampler(desc.filterMode == cudaFilterModeLinear, modes, desc.normalizedCoords != 0,
-                                           isFloat && bytes == 4);
-                acc->dims = dims;
-                accessors.push_back(std::move(acc));
-                return accessors.back().get();
+                result->texture = makeTexture(pixelFormat, dims == 3 ? 3 : 2, uint32_t(width), uint32_t(height),
+                                              uint32_t(depth), src, width * c * bytes);
+                if (sameTexels && result->texture != nil)
+                {
+                    texture = result->texture;
+                    textureSRGB = desc.sRGB;
+                    std::vector<char>().swap(texels);
+                }
+                return result;
             }
 
         private:
+            size_t bytesPerRow() const
+            {
+                return size_t(format.x / 8) * channels * width;
+            }
+
+            // Reads the texels back if only the texture has them
+            void restoreTexels()
+            {
+                if (!texels.empty() || texture == nil)
+                    return;
+                texels.resize(bytesPerRow() * height * depth);
+                [texture getBytes:texels.data()
+                      bytesPerRow:bytesPerRow()
+                    bytesPerImage:bytesPerRow() * height
+                       fromRegion:MTLRegionMake3D(0, 0, 0, width, height, depth)
+                      mipmapLevel:0
+                            slice:0];
+            }
+
             cudaChannelFormatDesc format;
             unsigned channels;
             size_t width, height, depth;
             uint32_t dims;
             std::vector<char> texels;
+            // The last texture with the same texels as the array
+            id<MTLTexture> texture = nil;
+            bool textureSRGB = false;
             std::vector<std::unique_ptr<TextureAccessor>> accessors;
         };
 
