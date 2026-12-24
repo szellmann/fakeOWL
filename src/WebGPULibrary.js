@@ -235,8 +235,10 @@ addToLibrary({
   // intersection programs call, have the bits 0x55555555 flipped)
   fakeOwlGpuCombineModules: async function(idsPtr, n, programsPtr, numPrograms) {
     const g = fakeOwlGpu;
-    const ids = Array.from(HEAP32.subarray(idsPtr >> 2, (idsPtr >> 2) + n));
-    const used = new Set(Array.from(HEAPU32.subarray(programsPtr >> 2, (programsPtr >> 2) + numPrograms),
+    // (addresses above 2 GB arrive negative)
+    idsPtr >>>= 0; n >>>= 0; programsPtr >>>= 0; numPrograms >>>= 0;
+    const ids = Array.from(HEAP32.subarray(idsPtr >>> 2, (idsPtr >>> 2) + n));
+    const used = new Set(Array.from(HEAPU32.subarray(programsPtr >>> 2, (programsPtr >>> 2) + numPrograms),
                                     (id) => '0x' + id.toString(16) + 'u'));
     const key = ids.join(',') + ':' + Array.from(used).sort().join(',');
     g.combined = g.combined || new Map();
@@ -540,17 +542,23 @@ addToLibrary({
 
     const t0 = performance.now();
     let uploaded = 0;
+    // (in parts: one writeBuffer() of more than 2 GB loses the device)
+    const writeHeap = (offset, bytes) => {
+      for (let done = 0; done < bytes; done += 268435456)
+        device.queue.writeBuffer(g.heap, offset + done, HEAPU8, offset + done, Math.min(268435456, bytes - done));
+    };
     if (full) {
-      device.queue.writeBuffer(g.heap, 0, HEAPU8, 0, size);
+      writeHeap(0, size);
       uploaded = size;
     } else {
       if (g.mirrored < size) {
-        device.queue.writeBuffer(g.heap, g.mirrored, HEAPU8, g.mirrored, size - g.mirrored);
+        writeHeap(g.mirrored, size - g.mirrored);
         uploaded += size - g.mirrored;
       }
       const n = HEAPU32[info + 1], list = HEAPU32[info + 2] >>> 2;
       for (let i = 0; i < n; ++i) {
-        const b = HEAPU32[list + 2 * i] & ~3, e = Math.min((HEAPU32[list + 2 * i + 1] + 3) & ~3, g.mirrored);
+        // (>>> 0: addresses above 2 GB are negative after & ~3)
+        const b = (HEAPU32[list + 2 * i] & ~3) >>> 0, e = Math.min(((HEAPU32[list + 2 * i + 1] + 3) & ~3) >>> 0, g.mirrored);
         if (b >= e) continue;
         device.queue.writeBuffer(g.heap, b, HEAPU8, b, e - b);
         uploaded += e - b;
@@ -577,7 +585,7 @@ addToLibrary({
         if (ranges.length)
           out('fakeOwl: mirror check: the GPU heap differs from host memory in the regions in ' + words + ' words, ' + ranges.length + ' ranges: ' + ranges.slice(0, 16).map((r) => '0x' + r[0].toString(16) + '..0x' + r[1].toString(16)).join(' '));
         // (all of it: then stores outside regions are what differs after)
-        device.queue.writeBuffer(g.heap, 0, HEAPU8, 0, size);
+        writeHeap(0, size);
       }
     }
     device.queue.writeBuffer(g.dirty, 0, marks);
@@ -729,7 +737,7 @@ addToLibrary({
       const parts = []; // { b, e: of the heap, at: in the readback buffer }
       let total = 0, bitsLo = g.stored.size, bitsHi = 0;
       const part = (b, e) => { parts.push({ b: b, e: e, at: total }); total += e - b; };
-      for (const r of inside) part(r[0] & ~3, Math.min((r[1] + 3) & ~3, size));
+      for (const r of inside) part((r[0] & ~3) >>> 0, Math.min(((r[1] + 3) & ~3) >>> 0, size));
       for (const r of wordRuns) part(r[0] * pageSize, Math.min(r[1] * pageSize, size));
       total = (total + 7) & ~7; // (mapAsync wants multiples of 8)
       if (total) readback(total);
