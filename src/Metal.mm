@@ -6,6 +6,7 @@
 
 #include <malloc/malloc.h>
 #include <mach/mach.h>
+#include <sys/mman.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -58,8 +59,230 @@ namespace fake
                 return q;
             }
 
-            // The malloc heap, visible to the GPU: device memory is host
-            // memory (cudaMalloc, OWL buffers, and whatever else device
+            // Whether device code may follow pointers to memory of the C
+            // library (malloc, new), not only to device memory. CUDA doesn't
+            // allow that, and it makes launches slower
+            // (FAKE_OWL_METAL_HEAP_POINTERS=1: yes)
+            bool heapPointers()
+            {
+                static const char* env = getenv("FAKE_OWL_METAL_HEAP_POINTERS");
+                static const bool result = env != nullptr && *env != 0 && *env != '0';
+                return result;
+            }
+
+            // Device memory (cudaMalloc, OWL buffers): host memory in one
+            // range of addresses, so that device code finds the GPU address
+            // of a pointer with a table lookup (fakeOwlTranslatePointer()).
+            // The range is reserved, and divided into slots; memory comes
+            // from chunks of one or more slots, each a Metal buffer. An
+            // allocation is in one chunk, as GPU addresses are only
+            // contiguous there. Large allocations get their own.
+            class Arena
+            {
+            public:
+                static Arena& get()
+                {
+                    // (never destroyed: static objects may free memory later)
+                    static Arena* arena = new Arena;
+                    return *arena;
+                }
+
+                void* alloc(size_t n)
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    if (n > size_t(MaxSlots) << ArenaSlotShift)
+                        return nullptr;
+                    n = (std::max<size_t>(n, 1) + Alignment - 1) / Alignment * Alignment;
+                    if (n <= SlotSize / 2)
+                        for (auto& [slot, c] : chunks)
+                            if (c.shared)
+                                if (void* p = take(slot, c, n))
+                                    return p;
+                    bool shared = n <= SlotSize / 2;
+                    size_t bytes = shared ? SlotSize : (n + vm_page_size - 1) / vm_page_size * vm_page_size;
+                    uint32_t numSlots = uint32_t((bytes + SlotSize - 1) >> ArenaSlotShift);
+                    uint32_t slot = findSlots(numSlots);
+                    if (slot != ~0u && mprotect(base + slot * SlotSize, bytes, PROT_READ | PROT_WRITE) == 0)
+                    {
+                        Chunk& c = chunks[slot];
+                        c.bytes = bytes;
+                        c.numSlots = numSlots;
+                        c.shared = shared;
+                        c.free[0] = bytes;
+                        return take(slot, c, n);
+                    }
+                    // Full: with heapPointers(), other memory works, too
+                    void* p = nullptr;
+                    return heapPointers() && posix_memalign(&p, Alignment, n) == 0 ? p : nullptr;
+                }
+
+                void free(void* p)
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    size_t offset = size_t((char*)p - base);
+                    if (p == nullptr || base == nullptr || offset >= size_t(MaxSlots) << ArenaSlotShift)
+                    {
+                        ::free(p);
+                        return;
+                    }
+                    auto it = std::prev(chunks.upper_bound(uint32_t(offset >> ArenaSlotShift)));
+                    Chunk& c = it->second;
+                    size_t start = offset - it->first * SlotSize;
+                    auto u = c.used.find(start);
+                    if (u == c.used.end())
+                    {
+                        FAKE_LOG(fake::logging::Level::Error) << "Metal backend: freeing device memory that isn't allocated";
+                        return;
+                    }
+                    size_t size = u->second;
+                    c.used.erase(u);
+                    if (c.used.empty() && !(c.shared && keepChunk(it->first)))
+                    {
+                        // Give the memory back, keep the addresses
+                        void* m = base + it->first * SlotSize;
+                        c.buffer = nil;
+                        mmap(m, c.bytes, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE | MAP_FIXED, -1, 0);
+                        chunks.erase(it);
+                        return;
+                    }
+                    auto next = c.free.lower_bound(start);
+                    if (next != c.free.end() && next->first == start + size)
+                    {
+                        size += next->second;
+                        next = c.free.erase(next);
+                    }
+                    if (next != c.free.begin())
+                    {
+                        auto prev = std::prev(next);
+                        if (prev->first + prev->second == start)
+                        {
+                            prev->second += size;
+                            return;
+                        }
+                    }
+                    c.free[start] = size;
+                }
+
+                // Adds the chunks to the table of heap regions
+                void addRegions(std::vector<HeapRegion>& table)
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    for (auto& [slot, c] : chunks)
+                    {
+                        void* m = base + slot * SlotSize;
+                        if (c.buffer == nil)
+                            c.buffer = [device() newBufferWithBytesNoCopy:m
+                                                                   length:c.bytes
+                                                                  options:MTLResourceStorageModeShared
+                                                              deallocator:nil];
+                        if (c.buffer != nil)
+                            table.push_back({ uint64_t(m), c.buffer.gpuAddress, c.bytes });
+                        else
+                            FAKE_LOG(fake::logging::Level::Error) << "Metal backend: could not make a buffer of "
+                                                                  << c.bytes << " bytes of device memory";
+                    }
+                }
+
+                void use(id<MTLComputeCommandEncoder> encoder)
+                {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    for (auto& [slot, c] : chunks)
+                        if (c.buffer != nil)
+                            [encoder useResource:c.buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                }
+
+                uint64_t start() const { return uint64_t(base); }
+
+                // Per slot, up to the last used one: what to add to pointers
+                // (table: with addRegions()'s)
+                std::vector<uint64_t> offsets(const std::vector<HeapRegion>& table) const
+                {
+                    std::vector<uint64_t> result;
+                    for (const HeapRegion& r : table)
+                    {
+                        uint64_t offset = r.host - start();
+                        if (base == nullptr || offset >= uint64_t(MaxSlots) << ArenaSlotShift)
+                            continue;
+                        size_t end = size_t((offset + r.size + SlotSize - 1) >> ArenaSlotShift);
+                        if (result.size() < end)
+                            result.resize(end, 0);
+                        for (size_t slot = size_t(offset >> ArenaSlotShift); slot < end; ++slot)
+                            result[slot] = r.gpu - r.host;
+                    }
+                    return result;
+                }
+
+            private:
+                static constexpr size_t Alignment = 256; // as CUDA's
+                static constexpr size_t SlotSize = size_t(1) << ArenaSlotShift;
+                static constexpr uint32_t MaxSlots = 8192; // 256 GB
+
+                struct Chunk
+                {
+                    size_t bytes = 0;
+                    uint32_t numSlots = 0;
+                    bool shared = false; // by small allocations
+                    std::map<size_t, size_t> free, used; // offset -> size
+                    id<MTLBuffer> buffer = nil;
+                };
+
+                char* base = nullptr;
+                std::map<uint32_t, Chunk> chunks; // by first slot
+                std::mutex mutex;
+
+                Arena()
+                {
+                    // Far from GPU addresses (or device code couldn't tell
+                    // which pointers are translated already)
+                    void* m = mmap((void*)0x200000000000, size_t(MaxSlots) << ArenaSlotShift, PROT_NONE,
+                                   MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+                    base = m != MAP_FAILED ? (char*)m : nullptr;
+                }
+
+                void* take(uint32_t slot, Chunk& c, size_t n)
+                {
+                    for (auto it = c.free.begin(); it != c.free.end(); ++it)
+                    {
+                        auto [start, size] = *it;
+                        if (size < n)
+                            continue;
+                        c.free.erase(it);
+                        if (size > n)
+                            c.free[start + n] = size - n;
+                        c.used[start] = n;
+                        return base + slot * SlotSize + start;
+                    }
+                    return nullptr;
+                }
+
+                // The first of n free slots in a row; ~0: none
+                uint32_t findSlots(uint32_t n) const
+                {
+                    if (base == nullptr)
+                        return ~0u;
+                    uint32_t slot = 0;
+                    for (const auto& [first, c] : chunks)
+                    {
+                        if (first - slot >= n)
+                            return slot;
+                        slot = first + c.numSlots;
+                    }
+                    return MaxSlots - slot >= n ? slot : ~0u;
+                }
+
+                // Keep one empty shared chunk: programs may allocate and
+                // free a little memory again and again
+                bool keepChunk(uint32_t slot) const
+                {
+                    for (const auto& [s, c] : chunks)
+                        if (s != slot && c.shared && c.used.empty())
+                            return false;
+                    return true;
+                }
+            };
+
+            // The arena and the malloc heap, visible to the GPU: device
+            // memory is host memory (the arena, and whatever else device
             // code finds pointers to), and device code follows pointers to
             // it wherever they are stored: fakeOwlTranslatePointer() moves
             // them to the GPU address of their heap region. The regions are
@@ -80,7 +303,9 @@ namespace fake
                 std::vector<HeapRegion> update()
                 {
                     std::lock_guard<std::mutex> lock(mutex);
-                    enumerate();
+                    numRanges = 0;
+                    if (heapPointers())
+                        enumerate();
                     std::map<uint64_t, Region> next;
                     std::vector<HeapRegion> table;
                     for (size_t i = 0; i < numRanges; ++i)
@@ -104,6 +329,9 @@ namespace fake
                         table.push_back({ start, r.buffer.gpuAddress, size });
                     }
                     regions.swap(next);
+                    Arena::get().addRegions(table);
+                    std::sort(table.begin(), table.end(),
+                              [](const HeapRegion& a, const HeapRegion& b) { return a.host < b.host; });
                     return table;
                 }
 
@@ -112,6 +340,7 @@ namespace fake
                     std::lock_guard<std::mutex> lock(mutex);
                     for (auto& [start, r] : regions)
                         [encoder useResource:r.buffer usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                    Arena::get().use(encoder);
                 }
 
             private:
@@ -314,6 +543,13 @@ namespace fake
                     overlap |= r.host < gpuEnd && r.host + r.size > gpuStart;
                 launch.heapGpuStart = gpuStart;
                 launch.heapGpuSize = table.empty() || overlap ? 0 : gpuEnd - gpuStart;
+                std::vector<uint64_t> offsets = Arena::get().offsets(table);
+                uint64_t arenaStart = Arena::get().start(), arenaSize = uint64_t(offsets.size()) << ArenaSlotShift;
+                launch.arenaStart = arenaStart;
+                launch.arenaSize = arenaStart < gpuEnd && arenaStart + arenaSize > gpuStart ? 0 : arenaSize;
+                if (!offsets.empty())
+                    data.pointer(launchOffset + offsetof(MetalLaunch, arenaOffsets),
+                                 data.add(offsets.data(), offsets.size() * sizeof(uint64_t)));
                 if (!table.empty())
                     data.pointer(launchOffset + offsetof(MetalLaunch, heap),
                                  data.add(table.data(), table.size() * sizeof(HeapRegion)));
@@ -447,7 +683,10 @@ namespace fake
                 if (commands.error == nil)
                     return true;
                 FAKE_LOG(fake::logging::Level::Error) << "Metal " << what << " failed: "
-                                                      << commands.error.localizedDescription.UTF8String;
+                                                      << commands.error.localizedDescription.UTF8String
+                        << (commands.error.code == MTLCommandBufferErrorPageFault && !heapPointers()
+                            ? " (if device code follows pointers to host memory that isn't CUDA's or OWL's, "
+                              "set FAKE_OWL_METAL_HEAP_POINTERS=1)" : "");
                 return false;
             }
 
@@ -1120,6 +1359,8 @@ namespace fake
             [constants setConstantValue:&crossModule type:MTLDataTypeBool atIndex:1];
             [constants setConstantValue:&frames type:MTLDataTypeBool atIndex:2];
             [constants setConstantValue:&kernel type:MTLDataTypeUInt atIndex:3];
+            bool heap = heapPointers();
+            [constants setConstantValue:&heap type:MTLDataTypeBool atIndex:4];
             return constants;
         }
 
@@ -1814,6 +2055,16 @@ namespace fake
             }
         }
     } // metal
+
+    extern "C" void* fakeOwlDeviceAlloc(size_t n)
+    {
+        return metal::Arena::get().alloc(n);
+    }
+
+    extern "C" void fakeOwlDeviceFree(void* p)
+    {
+        metal::Arena::get().free(p);
+    }
 
     Accel::SP createAccel()
     {

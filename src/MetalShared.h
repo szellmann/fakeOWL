@@ -11,6 +11,7 @@
 #ifdef __METAL_VERSION__
 #include <metal_raytracing>
 #define FAKE_OWL_GPU_PTR(T) device const T*
+#define FAKE_OWL_CONSTANT constant
 #define FAKE_OWL_INSTANCE_ACCEL ::metal::raytracing::instance_acceleration_structure
 #define FAKE_OWL_TEXTURE2D ::metal::texture2d<float>
 #define FAKE_OWL_TEXTURE3D ::metal::texture3d<float>
@@ -19,6 +20,7 @@
 #else
 #include <cstdint>
 #define FAKE_OWL_GPU_PTR(T) uint64_t
+#define FAKE_OWL_CONSTANT
 #define FAKE_OWL_INSTANCE_ACCEL uint64_t // MTLResourceID
 #define FAKE_OWL_TEXTURE2D uint64_t
 #define FAKE_OWL_TEXTURE3D uint64_t
@@ -152,7 +154,15 @@ namespace fake
             // loaded from memory may point into (not translated)
             uint64_t stackGpuStart;
             uint64_t stackGpuSize;
+            // The arena (Metal.mm: Arena), where device memory is: its
+            // host addresses (size 0: don't use this), and what to add to
+            // pointers into each of its slots to get GPU pointers
+            uint64_t arenaStart;
+            uint64_t arenaSize;
+            FAKE_OWL_GPU_PTR(uint64_t) arenaOffsets;
         };
+
+        constexpr FAKE_OWL_CONSTANT uint32_t ArenaSlotShift = 25; // 32 MB
 
         // Program calls get frames, for their stack variables that are
         // stored in memory, from a per-thread stack in device memory

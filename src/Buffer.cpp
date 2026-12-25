@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <new>
 #include <vector>
 
 #include "Buffer.h"
@@ -13,6 +14,14 @@
 
 namespace fake
 {
+    static void* allocate(std::size_t numBytes)
+    {
+        void* p = fakeOwlDeviceAlloc(std::max<std::size_t>(numBytes, 1));
+        if (p == nullptr)
+            throw std::bad_alloc();
+        return p;
+    }
+
     Buffer::Buffer(OWLDataType dataType, std::size_t numElems)
         : dataType(dataType)
         , numElems(numElems)
@@ -30,7 +39,7 @@ namespace fake
         : Buffer(dataType, numElems)
         , hostWritable(hostWritable)
     {
-        dataPtr = new uint8_t[numElems * GetDataTypeInfo(dataType).sizeInBytes];
+        dataPtr = allocate(numElems * GetDataTypeInfo(dataType).sizeInBytes);
         fakeOwlMemoryAllocated(dataPtr, numElems * GetDataTypeInfo(dataType).sizeInBytes, hostWritable);
 
         if (init != nullptr)
@@ -42,7 +51,7 @@ namespace fake
     HostBuffer::~HostBuffer()
     {
         fakeOwlMemoryReleased(dataPtr);
-        delete[] (uint8_t*)dataPtr;
+        fakeOwlDeviceFree(dataPtr);
     }
 
     void HostBuffer::resize(std::size_t newNumElems)
@@ -55,8 +64,8 @@ namespace fake
         std::memcpy(temp, dataPtr, oldSizeInBytes);
 
         fakeOwlMemoryReleased(dataPtr);
-        delete[] (uint8_t*)dataPtr;
-        dataPtr = new uint8_t[newSizeInBytes];
+        fakeOwlDeviceFree(dataPtr);
+        dataPtr = allocate(newSizeInBytes);
         std::memcpy(dataPtr, temp, std::min(oldSizeInBytes, newSizeInBytes));
         fakeOwlMemoryAllocated(dataPtr, newSizeInBytes, hostWritable);
 

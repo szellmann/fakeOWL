@@ -92,6 +92,12 @@ namespace
     // Kernels: which one the pipeline is for (the others' code is dropped)
     constant uint fakeOwlKernelId [[function_constant(3)]];
 
+    // Device code may follow pointers to the malloc heap (see
+    // heapPointers() in Metal.mm)
+    constant bool fakeOwlHeapPointersValue [[function_constant(4)]];
+    constant bool fakeOwlHeapPointers = is_function_constant_defined(fakeOwlHeapPointersValue)
+                                        && fakeOwlHeapPointersValue;
+
     // The instances around the innermost one, outermost first
     struct NestedInstances
     {
@@ -600,17 +606,14 @@ extern "C" void fakeOwlTrace(thread void* state, ulong traversable,
     FAKE_OWL_CALL(Miss, &sub, launch->miss[missIndex].programId);
 }
 
-// For pointers device code loads from memory: host pointers into the
-// malloc heap (device memory: cudaMalloc, OWL buffers, ...) become GPU
-// pointers; others stay as they are
-extern "C" device void* fakeOwlTranslatePointer(thread void* state, device void* p)
+// Pointers that aren't into the arena: a binary search (having it in the
+// code makes launches slower, even if it isn't reached)
+static ulong findPointer(constant MetalLaunch* launch, ulong host)
 {
-    constant MetalLaunch* launch = S->launch;
-    ulong host = ulong(p);
     if (host - launch->heapGpuStart < launch->heapGpuSize)
-        return p;
+        return host;
     if (fakeOwlFrames && host - launch->stackGpuStart < launch->stackGpuSize)
-        return p;
+        return host;
     uint lo = 0, hi = launch->numHeapRegions;
     while (lo < hi) // first region that starts after host
     {
@@ -621,10 +624,24 @@ extern "C" device void* fakeOwlTranslatePointer(thread void* state, device void*
             hi = mid;
     }
     if (lo == 0)
-        return p;
+        return host;
     device const HeapRegion& r = launch->heap[lo - 1];
     ulong offset = host - r.host;
-    return offset < r.size ? (device void*)(r.gpu + offset) : p;
+    return offset < r.size ? r.gpu + offset : host;
+}
+
+// For pointers device code loads from memory: host pointers into device
+// memory (cudaMalloc, OWL buffers: the arena) become GPU pointers, with
+// fakeOwlHeapPointers also those into the malloc heap; others stay as they
+// are
+extern "C" device void* fakeOwlTranslatePointer(thread void* state, device void* p)
+{
+    constant MetalLaunch* launch = S->launch;
+    ulong host = ulong(p);
+    ulong offset = host - launch->arenaStart;
+    if (offset < launch->arenaSize)
+        return (device void*)(host + launch->arenaOffsets[offset >> ArenaSlotShift]);
+    return fakeOwlHeapPointers ? (device void*)findPointer(launch, host) : p;
 }
 
 // Device printf (see PrintfRecord; fake_owl_air turns each call into

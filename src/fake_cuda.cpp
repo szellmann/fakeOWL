@@ -300,6 +300,24 @@ extern "C" void fakeOwlMemoryAllocated(const void* p, size_t n, int hostWritable
 #endif
 }
 
+#ifndef FAKE_OWL_BACKEND_METAL // (Metal.mm has its own)
+extern "C" void* fakeOwlDeviceAlloc(size_t n)
+{
+#ifdef _MSC_VER
+    return malloc(n);
+#else
+    // (CUDA's memory is aligned to 256 bytes, malloc()'s to 8 or 16)
+    void* p = nullptr;
+    return posix_memalign(&p, 256, n) == 0 ? p : nullptr;
+#endif
+}
+
+extern "C" void fakeOwlDeviceFree(void* p)
+{
+    free(p);
+}
+#endif
+
 extern "C" void fakeOwlMemoryReleased(const void* p)
 {
 #ifdef FAKE_OWL_BACKEND_WEBGPU

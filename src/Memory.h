@@ -18,4 +18,10 @@ extern "C"
     void fakeOwlMemoryChanged(const void* p, size_t n);
     // The host is about to read it
     void fakeOwlMemoryRead(const void* p, size_t n);
+
+    // Device memory: host memory, aligned as CUDA's; from the Metal
+    // backend's arena (see there), from the C library with other backends.
+    // nullptr: out of memory
+    void* fakeOwlDeviceAlloc(size_t n);
+    void fakeOwlDeviceFree(void* p);
 }

@@ -234,18 +234,15 @@ extern "C"
     void fakeOwlMemoryChanged(const void* p, size_t n);
     // The host is about to read [p, p + n), which launches may have written
     void fakeOwlMemoryRead(const void* p, size_t n);
+    // Device memory (host memory, from where the backend wants it)
+    void* fakeOwlDeviceAlloc(size_t n);
+    void fakeOwlDeviceFree(void* p);
 }
 
 __host__
 static cudaError_t cudaMalloc(void** devPtr, size_t size)
 {
-#ifdef _MSC_VER
-    *devPtr = malloc(size);
-#else
-    // (CUDA's memory is aligned to 256 bytes, malloc()'s to 8 or 16)
-    if (posix_memalign(devPtr, 256, size) != 0)
-        *devPtr = nullptr;
-#endif
+    *devPtr = fakeOwlDeviceAlloc(size);
     fake::lastCudaError = (*devPtr || size == 0) ? cudaSuccess : cudaErrorMemoryAllocation;
     fakeOwlMemoryAllocated(*devPtr, size, 0);
     return fake::lastCudaError;
@@ -270,7 +267,7 @@ __host__
 static cudaError_t cudaFree(void* devPtr)
 {
     fakeOwlMemoryReleased(devPtr);
-    free(devPtr);
+    fakeOwlDeviceFree(devPtr);
     return cudaSuccess;
 }
 
