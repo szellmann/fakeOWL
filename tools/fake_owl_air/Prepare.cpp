@@ -28,9 +28,14 @@ using namespace llvm;
 
 namespace air
 {
-    // keptFunctions(): instructions (with what a function calls)
+    // keptFunctions(): instructions (with what a function calls). Calls are
+    // expensive on the GPU, and pointer arguments can force variables into
+    // device memory: with 28000 instead of 5000, barney is 14-18% faster (3
+    // times for unstructured volumes), and takes up to 5 s longer to
+    // compile pipelines when it first runs. Without a limit, that is 10 s
+    // for its triangles alone, for another 3%
     static const uint64_t MinKeptSize = 200;
-    static const uint64_t MinKeptSavings = 5000;
+    static const uint64_t MinKeptSavings = 28000;
 
     // Instructions using constant expressions get them as instructions:
     // the writer then only deals with plain operands
