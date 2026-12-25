@@ -1469,15 +1469,20 @@ namespace fake
         // Whether to compile the programs' visible functions to binaries,
         // once for all pipelines, which then call them. Otherwise Metal's
         // compiler inlines them where the pipeline's code calls through the
-        // table: launches are faster (by 8% for a path tracer), but making
-        // the pipeline can take minutes if the programs are large. So only
-        // if the modules with the programs are, together.
+        // table. What is faster depends: a path tracer that shades in its
+        // ray generation program is 15% faster inlined, but one that does
+        // it in any-hit programs is 15% slower (these run in the middle of
+        // the traversal). Inlining large programs can also take minutes. So
+        // precompile if there are any-hit programs, or if the modules with
+        // the programs are large, together.
         // (FAKE_OWL_METAL_PRECOMPILE=0|1: never, always)
-        static bool precompile(const std::vector<const Program*>& programs)
+        static bool precompile(const std::vector<const Program*>& programs, bool anyHit)
         {
             static const char* env = getenv("FAKE_OWL_METAL_PRECOMPILE");
             if (env != nullptr && *env != 0)
                 return *env != '0';
+            if (anyHit)
+                return true;
             const size_t maxInlined = 400 * 1024;
             std::set<std::string> paths;
             size_t size = 0;
@@ -1554,7 +1559,7 @@ namespace fake
         // programs of other modules: programs[i] gets table index i + 1
         // (0: none)
         const CrossModulePipeline* crossModulePipeline(ModuleData* md, const std::vector<const Program*>& programs,
-                                                       int flags)
+                                                       bool anyHit, int flags)
         {
             std::string key = std::to_string(flags);
             std::vector<std::string> names;
@@ -1584,7 +1589,7 @@ namespace fake
             // Each function once: programs of the same module, loaded
             // twice, share their visible functions' names
             CrossModulePipeline& cmp = md->crossModule[key];
-            const bool precompiled = precompile(programs);
+            const bool precompiled = precompile(programs, anyHit);
             std::vector<id<MTLFunction>> functions = visibleFunctions(programs, names, flags, precompiled);
             NSMutableArray<id<MTLFunction>>* linked = [NSMutableArray array];
             for (id<MTLFunction> f : functions)
@@ -1696,6 +1701,7 @@ namespace fake
                 uint32_t numRayTypes = uint32_t(std::max(rayGen->getContext()->getRayTypeCount(), 1));
                 std::map<const Geom*, size_t> geomData;
                 std::map<const Accel*, size_t> hitRecords;
+                bool anyHit = false; // are there any-hit programs?
                 auto hitRecordsOf = [&](const Accel* a) -> size_t
                 {
                     auto it = hitRecords.find(a);
@@ -1713,6 +1719,7 @@ namespace fake
                             size_t r = offset + (g * numRayTypes + rt) * sizeof(HitRecord);
                             useProgram(r + offsetof(HitRecord, closestHit), geom->getClosestHitProg(int(rt)));
                             useProgram(r + offsetof(HitRecord, anyHit), geom->getAnyHitProg(int(rt)));
+                            anyHit = anyHit || programId(geom->getAnyHitProg(int(rt))) != 0;
                             if (a->user)
                                 useProgram(r + offsetof(HitRecord, intersection),
                                            ((const UserGeom*)geom)->getIntersectProg(int(rt)));
@@ -1832,7 +1839,7 @@ namespace fake
                                                       : programId(a) < programId(b);
                     });
                     programs.erase(std::unique(programs.begin(), programs.end()), programs.end());
-                    cmp = crossModulePipeline(md, programs, flags);
+                    cmp = crossModulePipeline(md, programs, anyHit, flags);
                     if (cmp == nullptr)
                         return;
                     for (const auto& [offset, program] : programAt)
@@ -1873,10 +1880,15 @@ namespace fake
                     [encoder useResource:t usage:MTLResourceUsageRead];
                 Heap::get().use(encoder);
                 [encoder useResource:log usage:MTLResourceUsageRead | MTLResourceUsageWrite];
+                // Rays that are traced together should be close to each
+                // other: blocks of an image; but tall and narrow launches
+                // are lists of rays, wrapped into rows, whose neighbors are
+                // in the same row
+                MTLSize threadgroup = uint64_t(h) > uint64_t(w) * 4 ? MTLSizeMake(64, 1, 1) : MTLSizeMake(8, 8, 1);
                 if (!frames)
                 {
                     [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), NSUInteger(h), 1)
-                       threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                       threadsPerThreadgroup:threadgroup];
                 }
                 else
                 {
@@ -1893,7 +1905,7 @@ namespace fake
                         if (y != 0)
                             [encoder memoryBarrierWithResources:&stack count:1];
                         [encoder dispatchThreads:MTLSizeMake(NSUInteger(w), std::min<NSUInteger>(tileRows, h - y), 1)
-                           threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                           threadsPerThreadgroup:threadgroup];
                     }
                 }
                 [encoder endEncoding];
