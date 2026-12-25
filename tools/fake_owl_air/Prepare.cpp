@@ -117,11 +117,53 @@ namespace air
         return true;
     }
 
+    // powi (clang makes it from multiplications when math is relaxed): as
+    // multiplications again, or as pow if the exponent isn't constant
+    static bool expandPowi(IntrinsicInst& call)
+    {
+        if (call.getIntrinsicID() != Intrinsic::powi)
+            return false;
+
+        IRBuilder<> b(&call);
+        Value* x = call.getArgOperand(0);
+        Value* n = call.getArgOperand(1);
+        Type* ft = x->getType();
+        Value* result = nullptr;
+        if (auto* constant = dyn_cast<ConstantInt>(n))
+        {
+            b.setFastMathFlags(call.getFastMathFlags());
+            int64_t exponent = constant->getSExtValue();
+            for (uint64_t e = uint64_t(std::abs(exponent)); e != 0; e >>= 1)
+            {
+                if (e & 1)
+                    result = result ? b.CreateFMul(result, x) : x;
+                if (e > 1)
+                    x = b.CreateFMul(x, x);
+            }
+            Value* one = ConstantFP::get(ft, 1.);
+            if (!result)
+                result = one;
+            else if (exponent < 0)
+                result = b.CreateFDiv(one, result);
+        }
+        else
+        {
+            // (not the approximate pow: it needn't support negative x)
+            Value* y = b.CreateSIToFP(n, ft->getScalarType());
+            if (auto* vt = dyn_cast<VectorType>(ft))
+                y = b.CreateVectorSplat(vt->getElementCount(), y);
+            result = b.CreateBinaryIntrinsic(Intrinsic::pow, x, y);
+        }
+        call.replaceAllUsesWith(result);
+        call.eraseFromParent();
+        return true;
+    }
+
     // Intrinsics without an AIR equivalent, expanded into integer
     // operations on the bits of the float (scalar or vector)
     static bool expandIntrinsic(IntrinsicInst& call)
     {
-        if (expandNeonIntrinsic(call))
+        if (expandNeonIntrinsic(call) || expandPowi(call))
             return true;
 
         Intrinsic::ID id = call.getIntrinsicID();

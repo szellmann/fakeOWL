@@ -4,6 +4,22 @@ set(CONFIGURE_FAKE_OWL_DIR ${CMAKE_CURRENT_LIST_DIR} CACHE INTERNAL "")
 # programs pass in ray payloads may point to buffers, not only to the stack
 # of the ray generation program (Metal has different pointers for the two)
 
+# FAKE_OWL_METAL_RELAXED_MATH (default: OFF): device code may reorder
+# floating point operations and use approximate division and math functions,
+# similar to nvcc's --use_fast_math (but infinities and NaNs still work).
+# Results change slightly
+
+# Metal backend: how clang may optimize device code's math. Fused
+# multiply-adds are always on, also across statements, as with nvcc (-fmad)
+function(_fake_owl_metal_math_flags result)
+    set(flags -ffp-contract=fast)
+    if (FAKE_OWL_METAL_RELAXED_MATH)
+        list(APPEND flags -fno-math-errno -fno-trapping-math -fno-signed-zeros
+                          -fassociative-math -freciprocal-math -fapprox-func)
+    endif()
+    set(${result} ${flags} PARENT_SCOPE)
+endfunction()
+
 # The C++ standard of device code: the project's, but at least C++17
 function(_fake_owl_device_std result target)
     set(std ${CMAKE_CXX_STANDARD})
@@ -39,6 +55,7 @@ function(fake_owl_compile_kernels_metal target file symbol base arch)
         set(payload --device-payload)
     endif()
     _fake_owl_device_std(std ${target})
+    _fake_owl_metal_math_flags(mathFlags)
     execute_process(COMMAND xcrun --show-sdk-path OUTPUT_VARIABLE sdk OUTPUT_STRIP_TRAILING_WHITESPACE)
     set(includes "$<TARGET_PROPERTY:${target},INCLUDE_DIRECTORIES>")
     set(defines "$<TARGET_PROPERTY:${target},COMPILE_DEFINITIONS>")
@@ -58,7 +75,7 @@ function(fake_owl_compile_kernels_metal target file symbol base arch)
     add_custom_command(
         OUTPUT ${base}.c
         BYPRODUCTS ${base}.metallib
-        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++${std} -O2 -fexceptions -fdeclspec
+        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++${std} -O2 ${mathFlags} -fexceptions -fdeclspec
                 -isysroot ${sdk} -nostdinc++ -isystem ${sdk}/usr/include/c++/v1
                 -D__CUDA_ARCH__=${arch} -DFAKE_OWL_DEVICE_IR "$<$<BOOL:${defines}>:-D$<JOIN:${defines},$<SEMICOLON>-D>>"
                 "$<$<CONFIG:Release,RelWithDebInfo,MinSizeRel>:-DNDEBUG>"
@@ -87,6 +104,7 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
         set(payload --device-payload)
     endif()
     _fake_owl_device_std(std "")
+    _fake_owl_metal_math_flags(mathFlags)
     if (TARGET owl)
         set(includes "$<TARGET_PROPERTY:owl,INTERFACE_INCLUDE_DIRECTORIES>")
     else()
@@ -130,7 +148,7 @@ function(fake_owl_compile_metal targetName file resultVar linkLibraries)
 
     add_custom_command(
         OUTPUT ${base}.metallib
-        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++${std} -O2 -fexceptions -fno-rtti -fdeclspec -isysroot ${sdk}
+        COMMAND ${FAKE_OWL_AIR_CLANG} -x c++ -std=c++${std} -O2 ${mathFlags} -fexceptions -fno-rtti -fdeclspec -isysroot ${sdk}
                 -D__CUDA_ARCH__=${fakeOwlCudaArch} -DFAKE_OWL_DEVICE_IR ${defines} -include cuda_runtime.h
                 "-I$<JOIN:${includes},;-I>" ${depfileFlags} -S -emit-llvm ${source} -o ${base}.ll
         COMMAND ${airTool} ${base}.ll -o ${base}.air.ll --optix ${payload}
